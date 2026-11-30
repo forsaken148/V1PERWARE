@@ -229,6 +229,8 @@ local function hbGetRemote()
     return nil
 end
 
+local shared = {}  -- cross-tab handles (stamina / generator) so config + Survivor tab can reach them
+
 -- ============================================================
 -- SETTINGS TAB
 -- ============================================================
@@ -652,89 +654,155 @@ end -- tabSettings
 do -- tabGlobal
 local tabGlobal  = win:Tab({ Title = "Global", Icon = "globe" })
 
--- Stamina
+-- Stamina (rebuilt: writes the Sprinting module fields directly, restores originals when off)
 local secStamina = tabGlobal:Section({ Title = "Stamina", Opened = true })
 
 local stam = {
-    on      = false,
-    loss    = 10,
-    gain    = 20,
-    max     = 100,
-    current = 100,
-    noLoss  = false,
-    thread  = nil,
+    on       = false,
+    loss     = 10,
+    gain     = 20,
+    max      = 100,
+    current  = 100,
+    noLoss   = false,
+    thread   = nil,
+    hooked   = false,
+    captured = {},
+    originals= {},
 }
+shared.stam = stam
 
+local _stamMod = nil
 local function stamModule()
+    if _stamMod then return _stamMod end
     local ok, m = pcall(function() return require(svc.RS.Systems.Character.Game.Sprinting) end)
-    return ok and m or nil
+    if ok and type(m) == "table" then _stamMod = m end
+    return _stamMod
 end
 
 local function stamIsKiller()
     local ch = lp.Character; if not ch then return false end
     local kf = getTeamFolder("Killers")
-    return kf and ch:IsDescendantOf(kf)
+    return kf and ch:IsDescendantOf(kf) or false
 end
 
-local function stamApply()
-    pcall(function()
-        local m = stamModule(); if not m then return end
-        if not m.DefaultsSet then pcall(function() m.Init() end) end
-        local forceNoLoss = stam.noLoss or stamIsKiller()
-        m.StaminaLoss = stam.loss; m.StaminaGain = stam.gain
-        local abilityCapActive = type(m.StaminaCap) == "number" and m.StaminaCap < (m.MaxStamina or math.huge)
-        if not abilityCapActive then
-            m.MaxStamina = stam.max
-            if type(m.StaminaCap) == "number" then m.StaminaCap = stam.max end
-        end
-        m.StaminaLossDisabled = forceNoLoss
-        if m.Stamina and m.Stamina > stam.max then m.Stamina = stam.current end
+local stamApply, stamRestore, stamSet
+local function stamActive() return stam.on or stam.noLoss end
+
+-- Drain mode: stamina drains like normal, but once it hits 0 it keeps going negative instead of locking you out.
+stam.negative = false
+local negConn
+local function stamNegTick(dt)
+    if not stam.negative then return end
+    local m = stamModule(); if not m or type(m.Stamina) ~= "number" then return end
+    local lossRate = type(m.StaminaLoss) == "number" and m.StaminaLoss or 10
+    local gainRate = type(m.StaminaGain) == "number" and m.StaminaGain or 10
+    if m.Stamina <= 0 then
+        stamSet(m, "StaminaLossDisabled", true)            -- stop the game's own empty-stamina lockout
+        if m.IsSprinting == true then m.Stamina = m.Stamina - lossRate * dt end
+        if m.Stamina < 0 and m.IsSprinting ~= true then m.Stamina = math.min(0, m.Stamina + gainRate * dt) end
         pcall(function() if m.__staminaChangedEvent then m.__staminaChangedEvent:Fire() end end)
-    end)
+    elseif stam.captured.StaminaLossDisabled and not stam.noLoss then
+        m.StaminaLossDisabled = stam.originals.StaminaLossDisabled or false   -- back above 0: normal drain again
+    end
+end
+local function stamNegSet(on)
+    stam.negative = on
+    if negConn then negConn:Disconnect(); negConn = nil end
+    if on then
+        negConn = svc.Run.Heartbeat:Connect(function(dt) pcall(stamNegTick, dt) end)
+    elseif stamActive() then pcall(stamApply)
+    else pcall(stamRestore) end
+end
+shared.stamNegSet = stamNegSet
+
+stamSet = function(m, field, value)
+    if not stam.captured[field] then
+        stam.captured[field] = true
+        stam.originals[field] = m[field]
+    end
+    m[field] = value
 end
 
-local function stamStart()
-    if stam.thread then return end
-    stam.thread = task.spawn(function()
-        while stam.on do
-            pcall(function()
-                if lp.Character and lp.Character:FindFirstChild("HumanoidRootPart") then stamApply() end
+stamRestore = function()
+    local m = stamModule(); if not m then return end
+    for field in pairs(stam.captured) do
+        pcall(function() m[field] = stam.originals[field] end)
+    end
+    stam.captured, stam.originals = {}, {}
+    pcall(function() m.StaminaLossDisabled = false end)
+end
+
+stamApply = function()
+    local m = stamModule(); if not m then return end
+    if stam.on then
+        stamSet(m, "MaxStamina",  stam.max)
+        stamSet(m, "StaminaGain", stam.gain)
+        stamSet(m, "StaminaLoss", stam.loss)
+    end
+    local noLoss = stam.noLoss or (stam.on and stamIsKiller())
+    if noLoss then
+        stamSet(m, "StaminaLossDisabled", true)
+    elseif stam.captured.StaminaLossDisabled and not stam.negative then
+        m.StaminaLossDisabled = stam.originals.StaminaLossDisabled or false
+    end
+    if not stam.hooked and typeof(m.Init) == "function" then
+        stam.hooked = true
+        local oldInit = m.Init
+        m.Init = function(...)
+            local r = oldInit(...)
+            if stamActive() then pcall(stamApply) end
+            return r
+        end
+    end
+end
+
+local function stamRefresh()
+    if stamActive() then
+        if not stam.thread then
+            stam.thread = task.spawn(function()
+                while stamActive() do
+                    pcall(stamApply)
+                    task.wait(0.25)
+                end
+                stam.thread = nil
+                if not stamActive() then pcall(stamRestore) end
             end)
-            task.wait(0.5)
-        end; stam.thread = nil
-    end)
+        end
+    end
 end
-
-local function stamStop()
-    stam.on = false
-    if stam.thread then task.cancel(stam.thread); stam.thread = nil end
-end
+shared.stamRefresh = stamRefresh
 
 secStamina:Toggle({ Title = "Custom Stamina", Type = "Checkbox", Flag = "stamOn", Default = stam.on,
-    Callback = function(on) pcall(function() stam.on = on; if on then stamStart() else stamStop() end end) end })
+    Callback = function(on) pcall(function() stam.on = on; stamRefresh(); if not on and not stamActive() then stamRestore() end end) end })
 
 secStamina:Slider({ Title = "Loss Rate",     Flag = "stamLoss", Step = 1, Value = { Min = 0,  Max = 50,  Default = stam.loss    }, Callback = function(v) pcall(function() stam.loss = v end) end })
 secStamina:Slider({ Title = "Gain Rate",     Flag = "stamGain", Step = 1, Value = { Min = 0,  Max = 50,  Default = stam.gain    }, Callback = function(v) pcall(function() stam.gain = v end) end })
 secStamina:Slider({ Title = "Max Pool",      Flag = "stamMax", Step = 1, Value = { Min = 50, Max = 500, Default = stam.max     }, Callback = function(v) pcall(function() stam.max = v end) end })
-secStamina:Slider({ Title = "Current Value", Flag = "stamCurrent", Step = 1, Value = { Min = 0,  Max = 500, Default = stam.current }, Callback = function(v) pcall(function() stam.current = v end) end })
+secStamina:Slider({ Title = "Current Value", Flag = "stamCurrent", Step = 1, Value = { Min = 0,  Max = 500, Default = stam.current }, Callback = function(v)
+    pcall(function()
+        stam.current = v
+        local m = stamModule()
+        if stam.on and m and type(m.Stamina) == "number" then m.Stamina = math.min(v, stam.max) end
+    end)
+end })
+secStamina:Toggle({ Title = "Infinite Stamina (Drain → Negative)", Type = "Checkbox", Flag = "stamNegative", Default = false,
+    Callback = function(on) pcall(stamNegSet, on) end })
 secStamina:Toggle({ Title = "Infinite Stamina", Type = "Checkbox", Flag = "stamNoLoss", Default = stam.noLoss,
     Callback = function(on)
         pcall(function()
-            stam.noLoss = on; stamApply()
-            if on and not stam.on then stam.on = true; stamStart() end
+            stam.noLoss = on
+            if on then stamRefresh() else
+                local m = stamModule()
+                if m and not stamActive() then stamRestore() elseif m then stamApply() end
+            end
         end)
     end
 })
 
-if stam.on then stamStart() end
-
 lp.CharacterAdded:Connect(function()
-    task.delay(1.5, function()
-        pcall(function()
-            if stam.on then stamApply(); if not stam.thread then stamStart() end end
-        end)
-    end)
+    task.delay(1.5, function() pcall(function() if stamActive() then stamRefresh(); stamApply() end end) end)
 end)
+
 
 -- Speed Hack
 local secSpeed = tabGlobal:Section({ Title = "Speed Hack", Opened = true })
@@ -749,7 +817,6 @@ local function speedApply()
     pcall(function()
         if not speedHack.on then return end
         local m = speedModule(); if not m then return end
-        if not m.DefaultsSet then pcall(function() m.Init() end) end
         if speedHack.speed ~= speedHack.lastApplied then
             m.SprintSpeed = speedHack.speed; pcall(function() m.MaxSprintSpeed = speedHack.speed end)
             speedHack.lastApplied = speedHack.speed
@@ -1183,100 +1250,417 @@ secAutoCollision:Slider({ Title = "Max Distance",  Flag = "acMaxDist", Step = 5,
 
 end -- tabGlobal
 do -- tabGen
+local function Notify(Title, Content, Duration)
+    pcall(function() ui:Notify({ Title = Title, Content = Content, Duration = Duration or 3 }) end)
+end
+
+local GenConfig, MinigameSolver, installMinigameHooks
+do
+local MinigameFolder, FlowBoardModule, LockBoardModule, FlowInputModule, GearInputModule, LockInputModule, ConnectInputModule
+local function findModuleByName(root, name)
+    if not root then return nil end
+    local direct = root:FindFirstChild(name, true)
+    if direct then
+        local ok, mod = pcall(require, direct)
+        if ok and mod then return mod, direct end
+    end
+    return nil
+end
+
+local function loadGeneratorModules()
+    -- Minigames folder (client inputs live here)
+    pcall(function()
+        MinigameFolder = svc.RS:FindFirstChild("Systems")
+            and svc.RS.Systems:FindFirstChild("Player")
+            and svc.RS.Systems.Player:FindFirstChild("Game")
+            and svc.RS.Systems.Player.Game:FindFirstChild("Minigames")
+    end)
+    if not MinigameFolder then
+        pcall(function()
+            local systems = svc.RS:FindFirstChild("Systems")
+            if systems then
+                MinigameFolder = systems:FindFirstChild("Minigames", true)
+            end
+        end)
+    end
+
+    -- Board solvers
+    local ok, mod
+    ok, mod = pcall(function() return require(svc.RS.Modules.Minigames.FlowBoard) end)
+    if ok and mod then FlowBoardModule = mod end
+    if not FlowBoardModule then
+        FlowBoardModule = select(1, findModuleByName(svc.RS, "FlowBoard"))
+    end
+
+    ok, mod = pcall(function() return require(svc.RS.Modules.Minigames.LockBoard) end)
+    if ok and mod then LockBoardModule = mod end
+    if not LockBoardModule then
+        LockBoardModule = select(1, findModuleByName(svc.RS, "LockBoard"))
+    end
+
+    if MinigameFolder then
+        local map = {
+            FlowInput = function(m) FlowInputModule = m end,
+            GearInput = function(m) GearInputModule = m end,
+            LockInput = function(m) LockInputModule = m end,
+            ConnectInput = function(m) ConnectInputModule = m end,
+        }
+        for _, desc in ipairs(MinigameFolder:GetDescendants()) do
+            if desc:IsA("ModuleScript") and map[desc.Name] then
+                local okm, m = pcall(require, desc)
+                if okm and m then map[desc.Name](m) end
+            end
+        end
+        -- explicit paths as fallback
+        if not FlowInputModule then
+            pcall(function()
+                FlowInputModule = require(MinigameFolder.FlowClientMinigame.FlowInput)
+            end)
+        end
+        if not GearInputModule then
+            pcall(function()
+                GearInputModule = require(MinigameFolder.GearClientMinigame.GearInput)
+            end)
+        end
+        if not LockInputModule then
+            pcall(function()
+                LockInputModule = require(MinigameFolder.LockClientMinigame.LockInput)
+            end)
+        end
+        if not ConnectInputModule then
+            pcall(function()
+                ConnectInputModule = require(MinigameFolder.ConnectClientMinigame.ConnectInput)
+            end)
+        end
+    else
+        -- last resort global search
+        FlowInputModule = FlowInputModule or select(1, findModuleByName(svc.RS, "FlowInput"))
+        GearInputModule = GearInputModule or select(1, findModuleByName(svc.RS, "GearInput"))
+        LockInputModule = LockInputModule or select(1, findModuleByName(svc.RS, "LockInput"))
+        ConnectInputModule = ConnectInputModule or select(1, findModuleByName(svc.RS, "ConnectInput"))
+    end
+
+    local ready = FlowBoardModule and LockBoardModule and FlowInputModule and ConnectInputModule
+    if not ready then
+        warn("[FlexSaken] Generator solver modules incomplete — will retry on enable")
+        warn(string.format(
+            "[FlexSaken] FlowBoard=%s LockBoard=%s FlowInput=%s ConnectInput=%s GearInput=%s MinigameFolder=%s",
+            tostring(FlowBoardModule ~= nil),
+            tostring(LockBoardModule ~= nil),
+            tostring(FlowInputModule ~= nil),
+            tostring(ConnectInputModule ~= nil),
+            tostring(GearInputModule ~= nil),
+            tostring(MinigameFolder ~= nil)
+        ))
+    else
+        print("[FlexSaken] Generator solver modules ready")
+    end
+    return ready
+end
+
+pcall(loadGeneratorModules)
+
+-- Retry module load a few times (replication lag)
+task.spawn(function()
+    for attempt = 1, 8 do
+        if FlowBoardModule and FlowInputModule and ConnectInputModule and LockBoardModule then
+            break
+        end
+        task.wait(1.5)
+        pcall(loadGeneratorModules)
+    end
+end)
+
+GenConfig = {
+    StartDelay   = 1.5,
+    ActionDelay  = 0.05,
+    ConnectDelay = 1.0,
+    GearDelay    = 0.03,
+}
+
+MinigameSolver = {
+    Enabled       = false,
+    ManualEnabled = false,
+    AutoEnabled   = false,
+    Generation    = 0,
+    LockBoard     = nil,
+    Installed     = false,
+}
+
+local function solverDelay()       return math.max(0, GenConfig.ActionDelay  or 0.05) end
+local function connectSolverDelay() return math.max(0, GenConfig.ConnectDelay or 1)   end
+local function solverIsEnabled()   return MinigameSolver.ManualEnabled or MinigameSolver.AutoEnabled end
+
+local function stillSolving(token, object)
+    return solverIsEnabled()
+        and MinigameSolver.Generation == token
+        and object and not object.Ended
+end
+
+local function waitForSolver(object)
+    while object and not object.Ended and not solverIsEnabled() do
+        task.wait(0.05)
+    end
+    if not (object and not object.Ended and solverIsEnabled()) then return false end
+    local started = os.clock()
+    while object and not object.Ended and solverIsEnabled() and os.clock() - started < GenConfig.StartDelay do
+        task.wait(0.05)
+    end
+    return object and not object.Ended and solverIsEnabled()
+end
+
+local function solveFlowBoard(board)
+    local size, pairMap = board.Size, board.Pairs
+    local occupied, answer = {}, {}
+    local directions = { {-1,0},{1,0},{0,-1},{0,1} }
+    local endpointOwner = {}
+    for color, pair in pairs(pairMap) do
+        endpointOwner[pair[1]], endpointOwner[pair[2]] = color, color
+    end
+    local remaining = {}
+    for color in pairs(pairMap) do table.insert(remaining, color) end
+
+    local function candidates(color, limit)
+        local pair = pairMap[color]
+        local from, target = pair[1], pair[2]
+        local results, path, seen = {}, {from}, {[from]=true}
+        local function distance(cell)
+            local r,  c  = FlowBoardModule.ToRowCol(size, cell)
+            local tr, tc = FlowBoardModule.ToRowCol(size, target)
+            return math.abs(r-tr)+math.abs(c-tc)
+        end
+        local function walk(cell)
+            if #results >= limit then return end
+            if cell == target then table.insert(results, table.clone(path)); return end
+            local row, col = FlowBoardModule.ToRowCol(size, cell)
+            local nextCells = {}
+            for _, d in ipairs(directions) do
+                local nr, nc = row+d[1], col+d[2]
+                if nr>=1 and nr<=size and nc>=1 and nc<=size then
+                    local n = FlowBoardModule.ToIndex(size, nr, nc)
+                    local owner = endpointOwner[n]
+                    if not seen[n] and not occupied[n] and (not owner or (owner==color and n==target)) then
+                        table.insert(nextCells, n)
+                    end
+                end
+            end
+            table.sort(nextCells, function(a,b) return distance(a)<distance(b) end)
+            for _, n in ipairs(nextCells) do
+                seen[n]=true; table.insert(path,n)
+                walk(n)
+                path[#path]=nil; seen[n]=nil
+                if #results>=limit then break end
+            end
+        end
+        walk(from)
+        table.sort(results, function(a,b) return #a<#b end)
+        return results
+    end
+
+    local function search(colors)
+        if #colors==0 then return true end
+        local bestIndex, bestPaths
+        for i, color in ipairs(colors) do
+            local list = candidates(color, 300)
+            if #list==0 then return false end
+            if not bestPaths or #list<#bestPaths then bestIndex, bestPaths = i, list end
+        end
+        local color = colors[bestIndex]
+        local nextColors = table.clone(colors); table.remove(nextColors, bestIndex)
+        for _, path in ipairs(bestPaths) do
+            for _, cell in ipairs(path) do occupied[cell]=true end
+            answer[color]=path
+            if search(nextColors) then return true end
+            answer[color]=nil
+            for _, cell in ipairs(path) do occupied[cell]=nil end
+        end
+        return false
+    end
+
+    return search(remaining) and answer or nil
+end
+
+function installMinigameHooks()
+    if MinigameSolver.Installed then return true end
+    if not (FlowBoardModule and LockBoardModule and FlowInputModule and ConnectInputModule) then
+        pcall(loadGeneratorModules)
+    end
+    if not (FlowBoardModule and LockBoardModule and FlowInputModule and ConnectInputModule) then
+        warn("[FlexSaken] Cannot install minigame hooks — required modules missing")
+        Notify("Auto Generator", "Modules not found yet — open a gen and toggle again", 5)
+        return false
+    end
+    MinigameSolver.Installed = true
+    print("[FlexSaken] Minigame hooks installed")
+
+    local oldLockBoardNew = LockBoardModule.new
+    LockBoardModule.new = function(...)
+        local board = oldLockBoardNew(...)
+        MinigameSolver.LockBoard = board
+        return board
+    end
+
+    local oldFlowNew = FlowInputModule.new
+    FlowInputModule.new = function(board, renderer, callbacks)
+        local object = oldFlowNew(board, renderer, callbacks)
+        local token = MinigameSolver.Generation
+        task.spawn(function()
+            if not waitForSolver(object) then return end
+            task.wait(solverDelay())
+            if not stillSolving(token, object) then return end
+            local paths = solveFlowBoard(board)
+            if not paths then warn('[Generator Solver] Flow solution was not found'); return end
+            for color, path in pairs(paths) do
+                if not stillSolving(token, object) then return end
+                local ok, drawing = pcall(function() return board:Begin(path[1]) end)
+                if ok and drawing then
+                pcall(function() renderer:Render() end); task.wait(solverDelay())
+                for index = 2, #path do
+                    if not stillSolving(token, object) then return end
+                    pcall(function() board:Step(drawing, path[index], 0) end)
+                    pcall(function() renderer:Render() end); task.wait(solverDelay())
+                end
+                pcall(function() board:Release(drawing, true) end)
+                pcall(function() renderer:Render() end); task.wait(solverDelay())
+                end
+            end
+            if stillSolving(token, object) then
+                local solved = pcall(function() return board:IsSolved() end) and board:IsSolved()
+                if solved then
+                    MinigameSolver.Generation += 1
+                    pcall(function() object:__finish() end)
+                    pcall(function() callbacks.OnSolved() end)
+                end
+            end
+        end)
+        return object
+    end
+
+    local oldConnectNew = ConnectInputModule.new
+    ConnectInputModule.new = function(board, renderer, callbacks)
+        local object = oldConnectNew(board, renderer, callbacks)
+        local token = MinigameSolver.Generation
+        task.spawn(function()
+            if not waitForSolver(object) then return end
+            task.wait(connectSolverDelay())
+            if not stillSolving(token, object) then return end
+            for blob in pairs(board.Blobs) do
+                if not stillSolving(token, object) then return end
+                local linked = pcall(function() return board:GetLink(blob) end) and board:GetLink(blob)
+                if not linked then
+                    local ok, mate = pcall(function() return board:GetMate(blob) end)
+                    if ok and mate then
+                        pcall(function() board:Connect(blob, mate) end)
+                        pcall(function() renderer:Render() end); task.wait(connectSolverDelay())
+                    end
+                end
+            end
+            if stillSolving(token, object) then
+                local solved = pcall(function() return board:IsSolved() end) and board:IsSolved()
+                if solved then
+                    MinigameSolver.Generation += 1
+                    pcall(function() object:__finish() end)
+                    pcall(function() callbacks.OnSolved() end)
+                end
+            end
+        end)
+        return object
+    end
+
+    local oldGearNew = GearInputModule.new
+    GearInputModule.new = function(getCenter, callbacks, enabled)
+        local object = oldGearNew(getCenter, callbacks, enabled)
+        local token = MinigameSolver.Generation
+        task.spawn(function()
+            if not waitForSolver(object) then return end
+            task.wait(math.max(0.55, solverDelay()))
+            local deadline = os.clock() + 30  -- hard timeout
+            for _ = 1, 400 do
+                if not stillSolving(token, object) then return end
+                if os.clock() > deadline then return end
+                if object.Ended then
+                    MinigameSolver.Generation += 1
+                    return
+                end
+                pcall(function() callbacks.OnTurn(90) end)
+                task.wait(math.max(0, GenConfig.GearDelay or 0.03))
+            end
+            MinigameSolver.Generation += 1
+        end)
+        return object
+    end
+
+    local oldLockNew = LockInputModule.new
+    LockInputModule.new = function(ui, callbacks)
+        local object = oldLockNew(ui, callbacks)
+        local board  = MinigameSolver.LockBoard
+        local token  = MinigameSolver.Generation
+        task.spawn(function()
+            if not waitForSolver(object) then return end
+            local deadline = os.clock() + 30  -- hard timeout
+            while stillSolving(token, object) and board do
+                if os.clock() > deadline or object.Ended then
+                    MinigameSolver.Generation += 1
+                    return
+                end
+                local broken = pcall(function() return board:IsBroken() end) and board:IsBroken()
+                if broken then break end
+                local ok, onTarget = pcall(function()
+                    local now = workspace:GetServerTimeNow()
+                    return board:IsOnTarget(board:AngleAt(now))
+                end)
+                if ok and onTarget then
+                    pcall(function() callbacks.OnPress() end)
+                    task.wait(math.max(0.08, solverDelay()))
+                else
+                    svc.Run.Heartbeat:Wait()
+                end
+            end
+            MinigameSolver.Generation += 1
+        end)
+        return object
+    end
+end
+
+pcall(installMinigameHooks)
+
+local function genSetEnabled(enabled)
+    MinigameSolver.ManualEnabled = enabled
+    MinigameSolver.Enabled       = enabled
+    MinigameSolver.AutoEnabled   = enabled
+    MinigameSolver.Generation    += 1
+    if enabled then
+        task.spawn(function()
+            for _ = 1, 6 do
+                if installMinigameHooks() or MinigameSolver.Installed then break end
+                pcall(loadGeneratorModules)
+                task.wait(1)
+            end
+            if MinigameSolver.Installed then
+                Notify("Auto Generator", "Ready — start a generator minigame", 4)
+            else
+                Notify("Auto Generator", "Still missing modules — try again in-round", 5)
+            end
+        end)
+    end
+end
+
+shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
+
 local tabGen     = win:Tab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
-local flow = { on = false, nodeDelay = 0.04, lineDelay = 0.60 }
-
-local function flowKey(n) return n.row.."-"..n.col end
-
-local function flowNeighbour(r1,c1,r2,c2)
-    if r2==r1-1 and c2==c1 then return"up" end; if r2==r1+1 and c2==c1 then return"down" end
-    if r2==r1 and c2==c1-1 then return"left" end; if r2==r1 and c2==c1+1 then return"right" end; return false
-end
-
-local function flowOrder(path, endpoints)
-    if not path or #path == 0 then return path end
-    local lookup = {}
-    for _, n in ipairs(path) do lookup[flowKey(n)] = n end
-    local start
-    for _, ep in ipairs(endpoints or {}) do
-        for _, n in ipairs(path) do
-            if n.row == ep.row and n.col == ep.col then start = { row = ep.row, col = ep.col }; break end
-        end
-        if start then break end
-    end
-    if not start then
-        for _, n in ipairs(path) do
-            local nb = 0
-            for _, d in ipairs({{-1,0},{1,0},{0,-1},{0,1}}) do
-                if lookup[(n.row+d[1]).."-"..(n.col+d[2])] then nb += 1 end
-            end
-            if nb == 1 then start = { row = n.row, col = n.col }; break end
-        end
-    end
-    if not start then start = { row = path[1].row, col = path[1].col } end
-    local pool, ordered = {}, {}
-    for _, n in ipairs(path) do pool[flowKey(n)] = { row = n.row, col = n.col } end
-    local cur = start
-    table.insert(ordered, { row = cur.row, col = cur.col }); pool[flowKey(cur)] = nil
-    while next(pool) do
-        local moved = false
-        for k, node in pairs(pool) do
-            if flowNeighbour(cur.row, cur.col, node.row, node.col) then
-                table.insert(ordered, { row = node.row, col = node.col })
-                pool[k] = nil; cur = node; moved = true; break
-            end
-        end
-        if not moved then break end
-    end
-    return ordered
-end
-
-local function flowSolve(puzzle)
-    pcall(function()
-        if not puzzle or not puzzle.Solution then return end
-        local indices = {}
-        for i = 1, #puzzle.Solution do indices[i] = i end
-        for i = #indices, 2, -1 do local j = math.random(1, i); indices[i], indices[j] = indices[j], indices[i] end
-        for _, ci in ipairs(indices) do
-            local solution = puzzle.Solution[ci]; if not solution then continue end
-            local ordered = flowOrder(solution, puzzle.targetPairs[ci])
-            if not ordered or #ordered == 0 then continue end
-            puzzle.paths[ci] = {}
-            for _, node in ipairs(ordered) do
-                table.insert(puzzle.paths[ci], { row = node.row, col = node.col })
-                puzzle:updateGui(); task.wait(flow.nodeDelay)
-            end
-            task.wait(flow.lineDelay); puzzle:checkForWin()
-        end
-    end)
-end
-
-do
-    pcall(function()
-        local modFolder  = svc.RS:FindFirstChild("Modules")
-        local miniFolder = modFolder and modFolder:FindFirstChild("Minigames")
-        local fgFolder   = miniFolder and miniFolder:FindFirstChild("FlowGameManager")
-        local fgModule   = fgFolder and fgFolder:FindFirstChild("FlowGame")
-        if fgModule then
-            local ok, FG = pcall(require, fgModule)
-            if ok and FG and FG.new then
-                local orig = FG.new
-                FG.new = function(...)
-                    local p = orig(...)
-                    if flow.on then task.spawn(function() task.wait(0.3); flowSolve(p) end) end
-                    return p
-                end
-            else warn("[v1prware] FlowGame: failed to require FlowGame module — auto-solve disabled") end
-        else warn("[v1prware] FlowGame: FlowGame not found — auto-solve disabled") end
-    end)
-end
-
-secGenAuto:Toggle({ Title = "Auto Solve", Type = "Checkbox", Flag = "flowOn", Default = flow.on, Callback = function(on) pcall(function() flow.on = on end) end })
-secGenAuto:Slider({ Title = "Node Speed", Flag = "flowNodeDelay", Step = 0.02, Value = { Min = 0.01, Max = 0.50, Default = flow.nodeDelay }, Callback = function(v) pcall(function() flow.nodeDelay = v end) end })
-secGenAuto:Slider({ Title = "Line Pause", Flag = "flowLineDelay", Step = 0.10, Value = { Min = 0.00, Max = 1.00, Default = flow.lineDelay }, Callback = function(v) pcall(function() flow.lineDelay = v end) end })
-
+secGenAuto:Toggle({ Title = "Auto Solve", Type = "Checkbox", Flag = "flowOn", Default = false,
+    Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Slider({ Title = "Start Delay (s)", Flag = "genStartDelay", Step = 0.1, Value = { Min = 0, Max = 5, Default = 1.5 },
+    Callback = function(v) pcall(function() GenConfig.StartDelay = v end) end })
+secGenAuto:Slider({ Title = "Flow Cell Speed (ms)", Flag = "genFlowMs", Step = 1, Value = { Min = 0, Max = 250, Default = 50 },
+    Callback = function(v) pcall(function() GenConfig.ActionDelay = v / 1000 end) end })
+secGenAuto:Slider({ Title = "Connect Pair Delay (ms)", Flag = "genConnectMs", Step = 1, Value = { Min = 100, Max = 3000, Default = 1000 },
+    Callback = function(v) pcall(function() GenConfig.ConnectDelay = v / 1000 end) end })
+secGenAuto:Slider({ Title = "Gear Turn Speed (ms)", Flag = "genGearMs", Step = 1, Value = { Min = 0, Max = 150, Default = 30 },
+    Callback = function(v) pcall(function() GenConfig.GearDelay = v / 1000 end) end })
+end -- scope
 -- ============================================================
 -- KILLER TAB
 -- ============================================================
@@ -2885,8 +3269,7 @@ secGen:Toggle({
     Callback = function(on)
         pcall(function()
             if win.Flags then win.Flags.flowOn = on end
-            flow = flow or {}
-            flow.on = on
+            if shared.gen then shared.gen.setEnabled(on) end
         end)
     end
 })
@@ -4424,6 +4807,588 @@ secConfigShare:Button({
 
 end -- interface tab
 -- ============================================================
+-- FLEXSAKEN PORT (Misc / Visual / Movement / Extra tabs)
+-- ============================================================
+do
+local okPort, errPort = pcall(function()
+
+local Players         = svc.Players
+local RS              = svc.RS
+local RunService      = svc.Run
+local UIS             = svc.Input
+local TextChatService = svc.TextChat
+local Lighting        = game:GetService("Lighting")
+local TeleportService = game:GetService("TeleportService")
+local LocalPlayer     = lp
+
+local FS = {}               -- feature state (replaces FlexSaken's State table)
+local fxToggles, fxSliders = {}, {}
+local HandleNoliNPC, Handle007n7NPC
+
+local function Notify(Title, Content, Duration)
+    pcall(function() ui:Notify({ Title = Title, Content = Content, Duration = Duration or 3 }) end)
+end
+
+local function FirePrompt(Prompt)
+    if typeof(fireproximityprompt) == "function" then fireproximityprompt(Prompt)
+    else Prompt:InputHoldBegin(); Prompt:InputHoldEnd() end
+end
+
+-- ---------- shared character / folder tracking ----------
+local PlayersFolder, KillersFolder, InGame, Remote
+local LocalCharacter, LocalHumanoid, LocalRoot, SpeedMultipliers
+local CharacterCallbacks = {}
+
+local function RefreshFolders()
+    PlayersFolder = workspace:FindFirstChild("Players") or PlayersFolder
+    if PlayersFolder then KillersFolder = PlayersFolder:FindFirstChild("Killers") or KillersFolder end
+    local map = workspace:FindFirstChild("Map")
+    InGame = (map and map:FindFirstChild("Ingame")) or InGame
+    if not Remote or not Remote.Parent then
+        local ok, re = pcall(function() return hbGetRemote() end)
+        if ok and re then Remote = re else
+            local nm = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Network", true)
+            local nf = nm and (nm:FindFirstChild("Network") or nm)
+            Remote = nf and nf:FindFirstChildOfClass("RemoteEvent") or Remote
+        end
+    end
+end
+RefreshFolders()
+
+local function OnCharacter(Character)
+    RefreshFolders()
+    LocalCharacter   = Character
+    LocalHumanoid    = Character:FindFirstChildOfClass("Humanoid") or Character:WaitForChild("Humanoid", 5)
+    LocalRoot        = (LocalHumanoid and LocalHumanoid.RootPart) or Character:FindFirstChild("HumanoidRootPart") or Character:WaitForChild("HumanoidRootPart", 5)
+    SpeedMultipliers = Character:FindFirstChild("SpeedMultipliers") or Character:WaitForChild("SpeedMultipliers", 5)
+    for _, cb in ipairs(CharacterCallbacks) do task.spawn(cb) end
+end
+LocalPlayer.CharacterAdded:Connect(OnCharacter)
+if LocalPlayer.Character then task.spawn(OnCharacter, LocalPlayer.Character) end
+task.spawn(function() for _ = 1, 10 do task.wait(3); RefreshFolders() end end)
+
+local function PlayerGuiNow() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end
+
+-- ---------- UI helpers ----------
+local function Tog(sec, key, title, default, cb)
+    fxToggles[key] = cb or false
+    FS[key] = default or false
+    sec:Toggle({ Title = title, Type = "Checkbox", Flag = "fx_" .. key, Default = default or false,
+        Callback = function(on) pcall(function() FS[key] = on; if cb then cb(on) end end) end })
+end
+local function Sld(sec, key, title, min, max, default, step, cb)
+    fxSliders[key] = cb or false
+    FS[key] = default
+    sec:Slider({ Title = title, Flag = "fx_" .. key, Step = step or 1, Value = { Min = min, Max = max, Default = default },
+        Callback = function(v) pcall(function() FS[key] = v; if cb then cb(v) end end) end })
+end
+local function Btn(sec, title, cb)
+    sec:Button({ Title = title, Callback = function() pcall(cb) end })
+end
+
+-- ======================= MISC FEATURES =======================
+local function CheckSlowness(v)
+    if not FS.AntiSlowness or not v or not v:IsA("NumberValue") then return end
+    local Name = v.Name
+    if Name == "Sprinting" or Name:lower() == "emoting" then return end
+    if Name == "DirectionalMovement" or Name == "FixingGenerator" or Name:upper() == "ENRAGED" then
+        if v.Value < 1 then v.Value = 1 end
+        v:GetPropertyChangedSignal("Value"):Connect(function() if v.Value < 1 then v.Value = 1 end end)
+    elseif v.Value > 0.03 and v.Value < 1 then v:Destroy()
+    else v:GetPropertyChangedSignal("Value"):Connect(function() if v.Value > 0.03 and v.Value < 1 then v:Destroy() end end) end
+end
+local function SetAntiSlowness(on)
+    if on and SpeedMultipliers then for _, c in ipairs(SpeedMultipliers:GetChildren()) do CheckSlowness(c) end end
+end
+table.insert(CharacterCallbacks, function()
+    if SpeedMultipliers then SpeedMultipliers.ChildAdded:Connect(CheckSlowness); SetAntiSlowness(FS.AntiSlowness) end
+end)
+
+local RagdollConnection
+local function SetDeleteRagdolls(on)
+    if RagdollConnection then RagdollConnection:Disconnect(); RagdollConnection = nil end
+    local Folder = workspace:FindFirstChild("Ragdolls"); if not on or not Folder then return end
+    Folder:ClearAllChildren()
+    RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
+end
+
+local function FakeNoliStep()
+    if not FS.DeleteFakeNoli or not KillersFolder then return end
+    for _, m in ipairs(KillersFolder:GetChildren()) do
+        if m:IsA("Model") and m:GetAttribute("IsFakeNoli") == true then m:Destroy() end
+    end
+end
+
+task.spawn(function()
+    for _ = 1, 40 do
+        RefreshFolders()
+        if InGame then
+            InGame.ChildAdded:Connect(function(Child)
+                if Child:IsA("Tool") then
+                    Child:SetAttribute("JustDropped", true)
+                    task.delay(1.5, function() if Child then Child:SetAttribute("JustDropped", nil) end end)
+                end
+                task.wait(0.1); pcall(function() if FS.Disable007n7NPC then Handle007n7NPC() end end)
+            end)
+            break
+        end
+        task.wait(3)
+    end
+end)
+
+local function AutoPickupStep()
+    if not FS.AutoPickup or not LocalRoot or not LocalCharacter then return end
+    local Backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    local Params = OverlapParams.new(); Params.FilterType = Enum.RaycastFilterType.Exclude
+    Params.FilterDescendantsInstances = { LocalCharacter, PlayersFolder }
+    for _, Part in ipairs(workspace:GetPartBoundsInRadius(LocalRoot.Position, 15, Params)) do
+        local Tool = Part.Parent
+        if Tool and Tool:IsA("Tool") and not Tool:GetAttribute("JustDropped") then
+            if not LocalCharacter:FindFirstChild(Tool.Name) and not (Backpack and Backpack:FindFirstChild(Tool.Name)) then
+                local Prompt = Tool:FindFirstChildWhichIsA("ProximityPrompt", true); if Prompt then FirePrompt(Prompt) end
+            end
+        end
+    end
+end
+
+local function TPToItem(ItemName)
+    if not LocalRoot or not LocalCharacter then return end
+    local Target
+    for _, o in ipairs(workspace:GetDescendants()) do
+        if o:IsA("BasePart") and not o.Anchored and o.Name:lower():find(ItemName:lower()) then Target = o; break end
+    end
+    if Target then
+        local Old = LocalRoot.CFrame; local OldPick = FS.AutoPickup
+        FS.AutoPickup = true; LocalRoot.CFrame = Target.CFrame * CFrame.new(0, 1.5, 0); task.wait(0.3)
+        LocalRoot.CFrame = Old; task.wait(0.5); if not OldPick then FS.AutoPickup = false end
+    else Notify("Items", "Could not find " .. ItemName .. " nearby", 3) end
+end
+
+local LastEscape = 0
+local function AutoEscapeStep()
+    if not FS.AutoEscape or not Remote or not KillersFolder or os.clock() - LastEscape < 0.5 then return end
+    local TempUI = PlayerGuiNow() and PlayerGuiNow():FindFirstChild("TemporaryUI")
+    local QTE = TempUI and TempUI:FindFirstChild("QTE")
+    if QTE and QTE.Visible then
+        LastEscape = os.clock()
+        for _, Killer in ipairs(KillersFolder:GetChildren()) do
+            if Killer.Name:lower() == "nosferatu" then
+                local P = Players:GetPlayerFromCharacter(Killer)
+                if P then Remote:FireServer(P.Name .. "NosHookQTE", { true }) end
+            end
+        end
+    end
+end
+
+local function ApplyInGameObjects()
+    if not InGame then return end
+    for _, o in ipairs(InGame:GetChildren()) do
+        local Lower = o.Name:lower()
+        if o:IsA("Folder") and o.Name:find("JohnDoeTrail") then
+            for _, p in ipairs(o:GetChildren()) do if p:IsA("BasePart") then p.CanTouch = not FS.DisableTrails end end
+        elseif o:IsA("Folder") and (Lower:find("shadows") or Lower:find("footprint")) then
+            for _, p in ipairs(o:GetChildren()) do if p:IsA("BasePart") then p.CanTouch = not FS.DisableFootprints end end
+        elseif o.Name == "SpikeCollision" then
+            o.Size  = FS.SmallSpikes and Vector3.new(11, 3.5, 3.5) or Vector3.new(11, 5, 5)
+            o.Shape = FS.SmallSpikes and Enum.PartType.Cylinder or Enum.PartType.Block
+        end
+    end
+end
+
+HandleNoliNPC = function()
+    RefreshFolders()
+    if not KillersFolder or not InGame then return end
+    if FS.DisableNoliNPC then
+        for _, m in ipairs(KillersFolder:GetChildren()) do
+            if m.Name:lower() == "noli" and not Players:GetPlayerFromCharacter(m) then
+                m.Parent = Lighting; pcall(function() m:PivotTo(m:GetPivot() * CFrame.new(0, -100, 0)) end)
+            end
+        end
+        local Themes = workspace:FindFirstChild("Themes")
+        if Themes then for _, s in ipairs(Themes:GetChildren()) do if s.Name:find("FakeLayer") and s:IsA("Sound") then s:Destroy() end end end
+    else
+        for _, m in ipairs(Lighting:GetChildren()) do
+            if m.Name:lower() == "noli" then m.Parent = InGame; pcall(function() m:PivotTo(m:GetPivot() * CFrame.new(0, 100, 0)) end) end
+        end
+    end
+end
+Handle007n7NPC = function()
+    RefreshFolders()
+    if not InGame then return end
+    if FS.Disable007n7NPC then
+        for _, m in ipairs(InGame:GetChildren()) do
+            if m.Name:lower() == "007n7" and not Players:GetPlayerFromCharacter(m) then
+                m.Parent = Lighting
+                local Root = m:FindFirstChild("HumanoidRootPart")
+                if Root then Root.ChildAdded:Connect(function(c) if c:IsA("Sound") and FS.Disable007n7NPC then c:Destroy() end end) end
+            end
+        end
+    else for _, m in ipairs(Lighting:GetChildren()) do if m.Name:lower() == "007n7" then m.Parent = InGame end end end
+end
+task.spawn(function()
+    for _ = 1, 40 do
+        RefreshFolders()
+        if KillersFolder then KillersFolder.ChildAdded:Connect(function() task.wait(0.5); pcall(HandleNoliNPC) end); break end
+        task.wait(3)
+    end
+end)
+
+local PrivacyKeys, PrivacyOriginals = { "HideKillerWins", "HidePlaytime", "HideSurvivorWins" }, {}
+local function ApplyHiddenStats(Player)
+    local Data = Player:FindFirstChild("PlayerData"); local Settings = Data and Data:FindFirstChild("Settings")
+    local Privacy = Settings and Settings:FindFirstChild("Privacy"); if not Privacy then return end
+    local Orig = PrivacyOriginals[Player.UserId]; if not Orig then Orig = {}; PrivacyOriginals[Player.UserId] = Orig end
+    for _, Key in ipairs(PrivacyKeys) do
+        local S = Privacy:FindFirstChild(Key)
+        if S then
+            if FS.AntiHiddenStats then if Orig[Key] == nil then Orig[Key] = S.Value end; S.Value = false
+            elseif Orig[Key] ~= nil then S.Value = Orig[Key]; Orig[Key] = nil end
+        end
+    end
+end
+local function SetAntiHiddenStats() for _, P in ipairs(Players:GetPlayers()) do ApplyHiddenStats(P) end end
+Players.PlayerAdded:Connect(function(P) task.delay(2, function() if FS.AntiHiddenStats then pcall(ApplyHiddenStats, P) end end) end)
+
+local PingGui, PingToken = nil, 0
+local function SetShowPing(on)
+    PingToken += 1; if PingGui then PingGui:Destroy(); PingGui = nil end; if not on then return end
+    local Token = PingToken
+    local Gui = Instance.new("ScreenGui"); Gui.Name = "PingDisplay"; Gui.ResetOnSpawn = false; Gui.Parent = PlayerGuiNow()
+    local Box = Instance.new("Frame"); Box.Size = UDim2.new(0, 82, 0, 28); Box.Position = UDim2.new(0, 6, 0, 6)
+    Box.BackgroundColor3 = Color3.fromRGB(18, 4, 6); Box.BackgroundTransparency = 0.15; Box.BorderSizePixel = 0; Box.Parent = Gui
+    Instance.new("UICorner", Box).CornerRadius = UDim.new(0, 6)
+    local Label = Instance.new("TextLabel"); Label.Size = UDim2.new(1, 0, 1, 0); Label.BackgroundTransparency = 1
+    Label.TextColor3 = Color3.fromRGB(255, 220, 225); Label.TextSize = 14; Label.Font = Enum.Font.GothamBold
+    Label.Text = "Ping: 0 ms"; Label.Parent = Box; PingGui = Gui
+    task.spawn(function()
+        while Token == PingToken and Gui.Parent do
+            local ok, p = pcall(function() return LocalPlayer:GetNetworkPing() end)
+            if ok and typeof(p) == "number" then
+                p = math.round(p * 1000); Label.Text = "Ping: " .. p .. " ms"
+                Label.TextColor3 = p <= 60 and Color3.fromRGB(60, 220, 80) or p <= 120 and Color3.fromRGB(255, 220, 50) or p <= 200 and Color3.fromRGB(255, 150, 40) or Color3.fromRGB(220, 20, 60)
+            end
+            task.wait(2)
+        end
+    end)
+end
+
+local function RejoinServer()
+    Notify("Rejoin", "Rejoining...", 3)
+    if workspace:GetAttribute("ServerType") == "VIP" then TeleportService:Teleport(game.PlaceId)
+    else TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId) end
+end
+
+-- ======================= VISUAL FEATURES =======================
+local function ApplyInjury()
+    local pg = PlayerGuiNow(); local TempUI = pg and pg:FindFirstChild("TemporaryUI")
+    if TempUI then
+        for _, o in ipairs(TempUI:GetDescendants()) do
+            if o.Name == "redFlash" or o.Name == "injuredVignette" then pcall(function() o.Visible = not FS.HideInjury end) end
+        end
+    end
+    local D = Lighting:FindFirstChild("HealthDesaturation"); if D then D.Enabled = not FS.HideInjury end
+end
+local function ApplyBlindness()
+    local B = Lighting:FindFirstChild("BlindnessBlur")
+    if B and B:IsA("BlurEffect") then B.Enabled = not FS.DisableBlindness end
+end
+Lighting.ChildAdded:Connect(function(Child)
+    if Child.Name == "HealthDesaturation" and FS.HideInjury then Child.Enabled = false
+    elseif Child.Name == "BlindnessBlur" and Child:IsA("BlurEffect") and FS.DisableBlindness then Child.Enabled = false end
+end)
+
+local DefaultZoom, DefaultOcclusion = LocalPlayer.CameraMaxZoomDistance, LocalPlayer.DevCameraOcclusionMode
+local function SetFreeZoom(on) LocalPlayer.CameraMaxZoomDistance = on and math.huge or DefaultZoom end
+local function SetCameraNoclip(on) LocalPlayer.DevCameraOcclusionMode = on and Enum.DevCameraOcclusionMode.Invisicam or DefaultOcclusion end
+
+local LightingSaved, FullbrightToken = nil, 0
+local function SetFullbright(on)
+    FullbrightToken += 1
+    if on then
+        if not LightingSaved then LightingSaved = { Brightness = Lighting.Brightness, Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient, GlobalShadows = Lighting.GlobalShadows } end
+        local Token = FullbrightToken
+        task.spawn(function()
+            while Token == FullbrightToken do
+                Lighting.Brightness = 2; Lighting.Ambient = Color3.new(1, 1, 1); Lighting.OutdoorAmbient = Color3.new(1, 1, 1); Lighting.GlobalShadows = false; task.wait(1)
+            end
+        end)
+    elseif LightingSaved then
+        Lighting.Brightness = LightingSaved.Brightness; Lighting.Ambient = LightingSaved.Ambient
+        Lighting.OutdoorAmbient = LightingSaved.OutdoorAmbient; Lighting.GlobalShadows = LightingSaved.GlobalShadows; LightingSaved = nil
+    end
+end
+
+local ShadowsToken, ShadowsSaved, FogToken, FogSaved = 0, nil, 0, nil
+local function SetNoShadows(on)
+    ShadowsToken += 1
+    if on then
+        if ShadowsSaved == nil then ShadowsSaved = Lighting.GlobalShadows end; local Token = ShadowsToken
+        task.spawn(function() while Token == ShadowsToken do Lighting.GlobalShadows = false; task.wait(1) end end)
+    elseif ShadowsSaved ~= nil then Lighting.GlobalShadows = ShadowsSaved; ShadowsSaved = nil end
+end
+local function SetNoFog(on)
+    FogToken += 1
+    if on then
+        if not FogSaved then
+            local A = Lighting:FindFirstChildOfClass("Atmosphere")
+            FogSaved = { Start = Lighting.FogStart, Finish = Lighting.FogEnd, Density = A and A.Density }
+        end
+        local Token = FogToken
+        task.spawn(function()
+            while Token == FogToken do
+                Lighting.FogStart = 1000000; Lighting.FogEnd = 1000000
+                local A = Lighting:FindFirstChildOfClass("Atmosphere"); if A then A.Density = 0 end; task.wait(1)
+            end
+        end)
+    elseif FogSaved then
+        Lighting.FogStart = FogSaved.Start; Lighting.FogEnd = FogSaved.Finish
+        local A = Lighting:FindFirstChildOfClass("Atmosphere"); if A and FogSaved.Density then A.Density = FogSaved.Density end; FogSaved = nil
+    end
+end
+
+-- POV changer (toggle + slider instead of a floating panel)
+local FOVObject, FOVMode, povOriginalCam, povOriginalVal = nil, "camera", nil, nil
+task.spawn(function()
+    local pd = LocalPlayer:WaitForChild("PlayerData", 15); if not pd then return end
+    local sf = pd:WaitForChild("Settings", 5); if not sf then return end
+    local gs = sf:WaitForChild("Game", 5); if not gs then return end
+    local fov = gs:WaitForChild("FieldOfView", 5)
+    if fov and fov:IsA("ValueBase") then FOVObject, FOVMode = fov, "playerData" end
+end)
+local function applyFOV()
+    if not FS.PovOn then return end
+    local target = FS.PovValue or 80
+    if FOVMode == "playerData" and FOVObject then FOVObject.Value = target end
+    local cam = workspace.CurrentCamera; if cam then cam.FieldOfView = target end
+end
+RunService.RenderStepped:Connect(function() pcall(applyFOV) end)
+local function SetPov(on)
+    if on then
+        local cam = workspace.CurrentCamera; if cam then povOriginalCam = cam.FieldOfView end
+        if FOVMode == "playerData" and FOVObject then povOriginalVal = FOVObject.Value end
+        applyFOV()
+    else
+        local cam = workspace.CurrentCamera; if cam and povOriginalCam then cam.FieldOfView = povOriginalCam end
+        if FOVMode == "playerData" and FOVObject and povOriginalVal then FOVObject.Value = povOriginalVal end
+    end
+end
+
+-- ======================= MOVEMENT FEATURES =======================
+local function ApplyJumping()
+    if not LocalHumanoid then return end
+    if FS.EnableJumping then
+        if LocalHumanoid:GetAttribute("SAB_JumpPower") == nil then LocalHumanoid:SetAttribute("SAB_JumpPower", LocalHumanoid.JumpPower) end
+        LocalHumanoid.UseJumpPower = true; LocalHumanoid.JumpPower = 47
+    elseif LocalHumanoid:GetAttribute("SAB_JumpPower") ~= nil then
+        LocalHumanoid.JumpPower = LocalHumanoid:GetAttribute("SAB_JumpPower"); LocalHumanoid:SetAttribute("SAB_JumpPower", nil)
+    end
+end
+table.insert(CharacterCallbacks, function() task.wait(0.25); ApplyJumping() end)
+
+local SpeedToken = 0
+local function SetSpeedBoost(on)
+    SpeedToken += 1; if not on then return end; local Token = SpeedToken
+    task.spawn(function()
+        while Token == SpeedToken do
+            local dt = RunService.Heartbeat:Wait()
+            if LocalCharacter and LocalHumanoid and LocalHumanoid.MoveDirection.Magnitude > 0 then
+                LocalCharacter:TranslateBy(LocalHumanoid.MoveDirection * (FS.SpeedValue or 1) * dt)
+            end
+        end
+    end)
+end
+
+local FlightConnection
+local function StopFlight()
+    if FlightConnection then FlightConnection:Disconnect(); FlightConnection = nil end
+    if LocalHumanoid then LocalHumanoid.PlatformStand = false end
+    local Head = LocalCharacter and LocalCharacter:FindFirstChild("Head"); if Head then Head.Anchored = false end
+end
+local function StartFlight()
+    StopFlight()
+    local Character, Humanoid = LocalCharacter, LocalHumanoid
+    local Head = Character and Character:FindFirstChild("Head")
+    if not Humanoid or not Head then return end
+    Humanoid.PlatformStand = true; Head.Anchored = true
+    FlightConnection = RunService.Heartbeat:Connect(function(dt)
+        if not Character.Parent then StopFlight(); return end
+        local Camera = workspace.CurrentCamera; if not Camera then return end
+        local Move = Humanoid.MoveDirection * ((FS.FlightSpeed or 1) * dt)
+        local HeadCF, CamCF = Head.CFrame, Camera.CFrame
+        local Offset = HeadCF:ToObjectSpace(CamCF).Position
+        CamCF = CamCF * CFrame.new(-Offset.X, -Offset.Y, -Offset.Z + 1)
+        local CamPos, HeadPos = CamCF.Position, HeadCF.Position
+        local Moved = CFrame.new(CamPos, Vector3.new(HeadPos.X, CamPos.Y, HeadPos.Z)):VectorToObjectSpace(Move)
+        Head.CFrame = CFrame.new(HeadPos) * (CamCF - CamPos) * CFrame.new(Moved)
+    end)
+end
+local function SetFlight(on) if on then StartFlight() else StopFlight() end end
+table.insert(CharacterCallbacks, function() if FS.Flight then task.wait(0.5); StartFlight() end end)
+
+-- ======================= EXTRA FEATURES =======================
+local function SetKillerWalls(on)
+    for _, o in ipairs(workspace:GetDescendants()) do
+        if o.Name == "KillerDoors" then for _, w in ipairs(o:GetChildren()) do if w:IsA("BasePart") then w.CanCollide = not on end end end
+    end
+end
+
+local function BreakFreeStep()
+    if not FS.AutoBreakFree or not Remote or not KillersFolder then return end
+    local pg = PlayerGuiNow(); local TempUI = pg and pg:FindFirstChild("TemporaryUI")
+    if not (TempUI and TempUI:FindFirstChild("QTE")) then return end
+    for _, K in ipairs(KillersFolder:GetChildren()) do
+        if K:IsA("Model") and K.Name == "Nosferatu" then
+            local U = K:GetAttribute("Username")
+            if U and U ~= LocalPlayer.Name then Remote:FireServer(U .. "NosHookQTE", { buffer.fromstring("\x01\x01") }); break end
+        end
+    end
+end
+local function PullRopeStep()
+    if not FS.AutoPullRope or not Remote or not KillersFolder or not LocalHumanoid then return end
+    local IsNos = false
+    for _, K in ipairs(KillersFolder:GetChildren()) do
+        if K:IsA("Model") and K.Name == "Nosferatu" and K:GetAttribute("Username") == LocalPlayer.Name then IsNos = true; break end
+    end
+    if not IsNos then return end
+    for _, Track in ipairs(LocalHumanoid:GetPlayingAnimationTracks()) do
+        local id = Track.Animation and Track.Animation.AnimationId
+        if id and id:match("%d+") == "113403615979705" then Remote:FireServer(LocalPlayer.Name .. "NosHookQTE", { buffer.fromstring("\x01\x01") }); break end
+    end
+end
+task.spawn(function() while task.wait(0.1) do pcall(BreakFreeStep); pcall(PullRopeStep) end end)
+
+-- Sk8 control override + fast spray
+local ShiftConnection, ControlActive, ControlConnection, SavedHumanoid = nil, false, nil, {}
+local function SetShiftlock(on)
+    if ShiftConnection then ShiftConnection:Disconnect(); ShiftConnection = nil end
+    if on then
+        UIS.MouseBehavior = Enum.MouseBehavior.LockCenter
+        ShiftConnection = RunService.RenderStepped:Connect(function()
+            local Camera = workspace.CurrentCamera
+            if LocalRoot and Camera then local L = Camera.CFrame.LookVector; LocalRoot.CFrame = CFrame.new(LocalRoot.Position, Vector3.new(L.X + LocalRoot.Position.X, LocalRoot.Position.Y, L.Z + LocalRoot.Position.Z)) end
+        end)
+    else UIS.MouseBehavior = Enum.MouseBehavior.Default end
+end
+local function StartOverride()
+    if ControlActive or not LocalHumanoid then return end; ControlActive = true; local H = LocalHumanoid
+    SavedHumanoid[H] = { WalkSpeed = H.WalkSpeed, AutoRotate = H.AutoRotate }
+    pcall(function() H.WalkSpeed = 60; H.AutoRotate = false end); SetShiftlock(true)
+    ControlConnection = RunService.RenderStepped:Connect(function()
+        local Root = LocalRoot; if not H.Parent or not Root then return end
+        pcall(function() H.WalkSpeed = 60; H.AutoRotate = false end)
+        local L = Root.CFrame.LookVector; local Flat = Vector3.new(L.X, 0, L.Z)
+        if Flat.Magnitude > 0 then H:Move(Flat.Unit) end
+    end)
+end
+local function StopOverride()
+    if not ControlActive then return end; ControlActive = false
+    if ControlConnection then ControlConnection:Disconnect(); ControlConnection = nil end; SetShiftlock(false)
+    local H = LocalHumanoid
+    if H then pcall(function() local s = SavedHumanoid[H]; if s then H.WalkSpeed = s.WalkSpeed; SavedHumanoid[H] = nil end; H.AutoRotate = true; H:Move(Vector3.zero) end) end
+end
+local function IsPlayingAnimation(Id)
+    if not LocalHumanoid then return false end
+    for _, T in ipairs(LocalHumanoid:GetPlayingAnimationTracks()) do
+        local a = T.Animation and tostring(T.Animation.AnimationId or ""):match("%d+"); if a == Id then return true end
+    end
+    return false
+end
+local SprayPhase, SprayBase = 0, nil
+RunService.RenderStepped:Connect(function(dt)
+    pcall(function()
+        if FS.Sk8Control then if IsPlayingAnimation("117058860640843") then StartOverride() else StopOverride() end elseif ControlActive then StopOverride() end
+        if not FS.FastSpray or not IsPlayingAnimation("96618767275101") or not LocalRoot then SprayPhase = 0; SprayBase = nil; return end
+        if not SprayBase or math.abs(math.sin(SprayPhase)) < 0.05 then SprayBase = LocalRoot.CFrame end
+        SprayPhase += dt * (math.pi * (FS.SpraySpeed or 0.5))
+        LocalRoot.CFrame = SprayBase + SprayBase.LookVector * (-math.sin(SprayPhase) * 2)
+    end)
+end)
+table.insert(CharacterCallbacks, function() if ShiftConnection then ShiftConnection:Disconnect(); ShiftConnection = nil end; ControlActive = false; SavedHumanoid = {}; SprayPhase = 0; SprayBase = nil end)
+
+-- background loop (same cadence as FlexSaken)
+task.spawn(function()
+    while task.wait(0.5) do
+        if FS.AutoPickup then pcall(AutoPickupStep) end
+        if FS.AutoEscape then pcall(AutoEscapeStep) end
+        if FS.DeleteFakeNoli then pcall(FakeNoliStep) end
+        if FS.DisableTrails or FS.DisableFootprints or FS.SmallSpikes then pcall(ApplyInGameObjects) end
+    end
+end)
+
+-- ======================= TABS =======================
+local tabMisc = win:Tab({ Title = "Misc", Icon = "wrench" })
+local sQoL = tabMisc:Section({ Title = "Quality of Life", Opened = true })
+Tog(sQoL, "AutoPickup",      "Auto Pickup Items")
+Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
+Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
+Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
+Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
+Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
+Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
+Tog(sQoL, "ShowPing",        "Show Ping", false, SetShowPing)
+local sRejoin = tabMisc:Section({ Title = "Rejoin", Opened = true })
+Btn(sRejoin, "Rejoin Server", RejoinServer)
+
+local tabVisual = win:Tab({ Title = "Visual", Icon = "eye" })
+local sLight = tabVisual:Section({ Title = "Lighting", Opened = true })
+Tog(sLight, "Fullbright", "Fullbright", false, SetFullbright)
+Tog(sLight, "NoShadows",  "No Shadows", false, SetNoShadows)
+Tog(sLight, "NoFog",      "No Fog", false, SetNoFog)
+local sCam = tabVisual:Section({ Title = "Camera", Opened = true })
+Tog(sCam, "FreeZoom",     "Free Zoom", false, SetFreeZoom)
+Tog(sCam, "CameraNoclip", "Camera Noclip", false, SetCameraNoclip)
+Tog(sCam, "PovOn",        "POV Changer", false, SetPov)
+Sld(sCam, "PovValue",     "POV (FOV)", 30, 120, 80, 1)
+local sFx = tabVisual:Section({ Title = "Effects", Opened = true })
+Tog(sFx, "HideInjury",       "Hide Injury Effect", false, ApplyInjury)
+Tog(sFx, "DisableBlindness", "Disable Blindness", false, ApplyBlindness)
+Tog(sFx, "SmallSpikes",      "Small Spikes")
+Tog(sFx, "DisableTrails",    "Disable Trails")
+Tog(sFx, "DisableFootprints","Disable Footprints")
+
+local tabMove = win:Tab({ Title = "Movement", Icon = "move" })
+local sSpeed = tabMove:Section({ Title = "Speed", Opened = true })
+Tog(sSpeed, "SpeedBoost", "Speed Boost", false, SetSpeedBoost)
+Sld(sSpeed, "SpeedValue", "Speed Extra (studs/s)", 0, 60, 10, 1)
+local sFly = tabMove:Section({ Title = "Flight", Opened = true })
+Tog(sFly, "Flight", "Flight", false, SetFlight)
+Sld(sFly, "FlightSpeed", "Flight Speed", 1, 100, 20, 1)
+local sJump = tabMove:Section({ Title = "Jumping", Opened = true })
+Tog(sJump, "EnableJumping", "Enable Jumping", false, ApplyJumping)
+
+local tabExtra = win:Tab({ Title = "Extra", Icon = "plus" })
+local sSpray = tabExtra:Section({ Title = "Sk8 / Spray", Opened = true })
+Tog(sSpray, "Sk8Control", "Sk8 Control Override")
+Tog(sSpray, "FastSpray",  "Fast Spray (Back & Forth)")
+Sld(sSpray, "SpraySpeed", "Spray Speed Multiplier", 0.1, 3, 0.5, 0.05)
+local sNos = tabExtra:Section({ Title = "Break Free / Pull Rope", Opened = true })
+Tog(sNos, "AutoBreakFree", "Auto Break Free (Nosferatu)")
+Tog(sNos, "AutoPullRope",  "Auto Pull Rope (Nosferatu)")
+local sNpc = tabExtra:Section({ Title = "In-Game", Opened = true })
+Tog(sNpc, "KillerWalls", "Noclip Killer Doors", false, SetKillerWalls)
+local sItems = tabExtra:Section({ Title = "Items", Opened = true })
+Btn(sItems, "TP to BloxyCola", function() TPToItem("BloxyCola") end)
+Btn(sItems, "TP to Medkit",    function() TPToItem("Medkit") end)
+
+-- re-apply saved flags after a config load
+shared.fxApply = function()
+    if not (win and win.Flags) then return end
+    for key, cb in pairs(fxToggles) do
+        local v = win.Flags["fx_" .. key]
+        if v ~= nil then FS[key] = v; if cb then pcall(cb, v) end end
+    end
+    for key, cb in pairs(fxSliders) do
+        local v = win.Flags["fx_" .. key]
+        if type(v) == "number" then FS[key] = v; if cb then pcall(cb, v) end end
+    end
+end
+
+end)
+if not okPort then warn("[v1prware] FlexSaken port failed: " .. tostring(errPort)) end
+end -- FlexSaken port
+
+-- ============================================================
 -- CONFIG APPLY
 -- ============================================================
 
@@ -4438,13 +5403,17 @@ function applyConfigFromFlags()
         if win.Flags.timerSide ~= nil then timerSide=type(win.Flags.timerSide)=="table" and win.Flags.timerSide[1] or win.Flags.timerSide; applyTimerPos() end
         if win.Flags.platEnabled ~= nil then platEnabled=win.Flags.platEnabled; if platEnabled then platStart() else platStop() end end
         if win.Flags.platDevice ~= nil then platDevice=win.Flags.platDevice end
-        if win.Flags.stamOn ~= nil then stam.on=win.Flags.stamOn end
-        if win.Flags.stamNoLoss ~= nil then stam.noLoss=win.Flags.stamNoLoss end
-        if type(win.Flags.stamLoss)=="number" then stam.loss=win.Flags.stamLoss end
-        if type(win.Flags.stamGain)=="number" then stam.gain=win.Flags.stamGain end
-        if type(win.Flags.stamMax)=="number" then stam.max=win.Flags.stamMax end
-        if type(win.Flags.stamCurrent)=="number" then stam.current=win.Flags.stamCurrent end
-        if stam.on or stam.noLoss then stamStart() end; if stam.noLoss then stamApply() end
+        if shared.stam then
+            local stam = shared.stam
+            if win.Flags.stamOn ~= nil then stam.on=win.Flags.stamOn end
+            if win.Flags.stamNoLoss ~= nil then stam.noLoss=win.Flags.stamNoLoss end
+            if type(win.Flags.stamLoss)=="number" then stam.loss=win.Flags.stamLoss end
+            if type(win.Flags.stamGain)=="number" then stam.gain=win.Flags.stamGain end
+            if type(win.Flags.stamMax)=="number" then stam.max=win.Flags.stamMax end
+            if type(win.Flags.stamCurrent)=="number" then stam.current=win.Flags.stamCurrent end
+            if win.Flags.stamNegative ~= nil and shared.stamNegSet then shared.stamNegSet(win.Flags.stamNegative) end
+            shared.stamRefresh()
+        end
         if win.Flags.speedOn ~= nil then speedHack.on=win.Flags.speedOn; if speedHack.on then speedStart() end end
         if type(win.Flags.speedValue)=="number" then speedHack.speed=win.Flags.speedValue; speedHack.lastApplied=0 end
         if win.Flags.hbOn ~= nil then hb.on=win.Flags.hbOn; if hb.on then hbStart() else hbStop() end end
@@ -4452,9 +5421,15 @@ function applyConfigFromFlags()
         if win.Flags.acOn ~= nil then ac.on=win.Flags.acOn; if not ac.on then for k in pairs(ac.active) do ac.active[k]=nil end; ac.chaseTarget=nil; ac.damageTarget=nil end end
         if type(win.Flags.acStrength)=="number" then ac.strength=win.Flags.acStrength end
         if type(win.Flags.acMaxDist)=="number" then ac.maxDist=win.Flags.acMaxDist end
-        if win.Flags.flowOn ~= nil then flow.on=win.Flags.flowOn end
-        if type(win.Flags.flowNodeDelay)=="number" then flow.nodeDelay=win.Flags.flowNodeDelay end
-        if type(win.Flags.flowLineDelay)=="number" then flow.lineDelay=win.Flags.flowLineDelay end
+        if shared.gen then
+            local g = shared.gen
+            if type(win.Flags.genStartDelay)=="number" then g.config.StartDelay=win.Flags.genStartDelay end
+            if type(win.Flags.genFlowMs)=="number" then g.config.ActionDelay=win.Flags.genFlowMs/1000 end
+            if type(win.Flags.genConnectMs)=="number" then g.config.ConnectDelay=win.Flags.genConnectMs/1000 end
+            if type(win.Flags.genGearMs)=="number" then g.config.GearDelay=win.Flags.genGearMs/1000 end
+            if win.Flags.flowOn ~= nil then g.setEnabled(win.Flags.flowOn) end
+        end
+        if shared.fxApply then pcall(shared.fxApply) end
         if win.Flags.aimOn ~= nil then aim.on=win.Flags.aimOn end
         if type(win.Flags.aimCooldown)=="number" then aim.cooldown=win.Flags.aimCooldown end
         if type(win.Flags.aimLockTime)=="number" then aim.lockTime=win.Flags.aimLockTime end
