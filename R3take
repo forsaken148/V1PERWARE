@@ -4636,7 +4636,483 @@ secCinematic:Toggle({
     Title = "Enable Cinematic Text", Type = "Checkbox", Flag = "VB_Cinematic", Default = false,
     Callback = function(v) pcall(function() if _VB then _VB.cinematicEnabled = v end end) end
 })
+
+-- ── Auto Block Button (on-screen 4th button toggle) ──
+local FourthBlock, StartFourthButton, StopFourthButton
+do
+    FourthBlock = { running = false, connections = {}, instance = nil, cachedPos = nil, cachedSize = nil, sourceName = nil, applyTint = nil }
+
+    -- abOn tracks whether SetAutoBlock is active; we read it from _VB.autoBlockOn
+    function StartFourthButton()
+        if FourthBlock.running then return end
+        FourthBlock.running = true
+        FourthBlock.connections = {}
+
+        do
+            local m = lp.PlayerGui:FindFirstChild("MainUI")
+            if m then
+                local c = m:FindFirstChild("AbilityContainer", true)
+                if c then
+                    local old = c:FindFirstChild("FourthBlockAbility")
+                    if old then pcall(function() old:Destroy() end) end
+                end
+            end
+        end
+
+        FourthBlock.applyTint = function()
+            local b = FourthBlock.instance
+            if not b or not b.Parent then return end
+            local on = _VB and _VB.autoBlockOn
+            local col = on and Color3.fromRGB(0, 255, 60) or Color3.fromRGB(255, 0, 0)
+            if b:IsA("ImageButton") or b:IsA("ImageLabel") then b.ImageColor3 = col end
+            for _, d in ipairs(b:GetDescendants()) do
+                if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+                    d.ImageColor3 = col
+                elseif d:IsA("Frame") and d.BackgroundTransparency < 1 then
+                    d.BackgroundColor3 = col
+                end
+            end
+        end
+
+        local toggleLastTick = 0
+        local TOGGLE_COOLDOWN = 0.15
+        local function Toggle()
+            local now = tick()
+            if now - toggleLastTick < TOGGLE_COOLDOWN then return end
+            toggleLastTick = now
+            local newVal = not (_VB and _VB.autoBlockOn)
+            SetAutoBlock(newVal)
+            if _VB then _VB.autoBlockOn = newVal end
+            -- sync the UI checkbox flag
+            pcall(function()
+                if win and win.Flags then win.Flags.abOn = newVal end
+            end)
+            task.defer(function()
+                if FourthBlock.applyTint then FourthBlock.applyTint() end
+            end)
+        end
+
+        table.insert(FourthBlock.connections, game:GetService("RunService").RenderStepped:Connect(function()
+            if not FourthBlock.running then return end
+            local b = FourthBlock.instance
+            if b and b.Parent then
+                local ok, p  = pcall(function() return b.AbsolutePosition end)
+                local ok2, s = pcall(function() return b.AbsoluteSize end)
+                if ok and ok2 then FourthBlock.cachedPos = p; FourthBlock.cachedSize = s end
+            else
+                FourthBlock.cachedPos = nil; FourthBlock.cachedSize = nil
+            end
+        end))
+
+        local function IsOnButton(pos)
+            local btn = FourthBlock.instance
+            if not btn or not btn.Parent then return false end
+            local ok, objs = pcall(function() return svc.Input:GetGuiObjectsAtPosition(pos.X, pos.Y) end)
+            if ok and objs and #objs > 0 then
+                local top = objs[1]
+                return top == btn or top:IsDescendantOf(btn)
+            end
+            if not FourthBlock.cachedPos or not FourthBlock.cachedSize then return false end
+            local p, s = FourthBlock.cachedPos, FourthBlock.cachedSize
+            return pos.X >= p.X and pos.X <= p.X + s.X and pos.Y >= p.Y and pos.Y <= p.Y + s.Y
+        end
+
+        local downPos, downTime = nil, 0
+        table.insert(FourthBlock.connections, svc.Input.InputBegan:Connect(function(input)
+            if not FourthBlock.running then return end
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+            if not IsOnButton(input.Position) then return end
+            downPos = input.Position; downTime = tick()
+        end))
+        table.insert(FourthBlock.connections, svc.Input.InputEnded:Connect(function(input)
+            if not FourthBlock.running then return end
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+            if not downPos then return end
+            local held = tick() - downTime; downPos = nil
+            if held > 0.5 then return end
+            if not IsOnButton(input.Position) then return end
+            Toggle()
+        end))
+
+        local function BindAll(root)
+            if not root then return end
+            local function tb(obj)
+                if not obj or not obj:IsA("GuiButton") then return end
+                pcall(function() obj.Active = true; obj.Selectable = true end)
+                pcall(function() obj.MouseButton1Click:Connect(Toggle) end)
+                pcall(function() obj.Activated:Connect(Toggle) end)
+            end
+            tb(root)
+            for _, d in ipairs(root:GetDescendants()) do if d:IsA("GuiObject") then tb(d) end end
+        end
+
+        task.spawn(function()
+            while FourthBlock.running do
+                task.wait(0.5)
+                if not FourthBlock.running then break end
+                local m = lp.PlayerGui:FindFirstChild("MainUI")
+                if m then
+                    local c = m:FindFirstChild("AbilityContainer", true)
+                    if c then
+                        local blockBtn = c:FindFirstChild("Block")
+                        local cloneBtn = c:FindFirstChild("Clone")
+                        local orig = blockBtn or cloneBtn
+                        local char = lp.Character
+                        if blockBtn and cloneBtn and char and char.Name == "007n7" then
+                            orig = cloneBtn
+                        end
+                        local e = c:FindFirstChild("FourthBlockAbility")
+                        local needsRecreate = false
+                        if not e then
+                            needsRecreate = (orig ~= nil)
+                        elseif not orig then
+                            needsRecreate = false
+                        elseif FourthBlock.sourceName ~= orig.Name then
+                            needsRecreate = true
+                        elseif FourthBlock.instance ~= e then
+                            FourthBlock.instance = e
+                            BindAll(e)
+                            if FourthBlock.applyTint then FourthBlock.applyTint() end
+                        end
+                        if needsRecreate and orig then
+                            if e then pcall(function() e:Destroy() end) end
+                            local clone = orig:Clone()
+                            clone.Name = "FourthBlockAbility"
+                            clone.LayoutOrder = 4
+                            if clone:IsA("GuiObject") then clone.ZIndex = 50 end
+                            for _, d in ipairs(clone:GetDescendants()) do
+                                if d:IsA("TextLabel") or d:IsA("TextButton") then
+                                    local t = d.Text:lower()
+                                    if t:find("block") or t:find("clone") then
+                                        d.Text = ""; d.Visible = false
+                                    end
+                                end
+                                if d:IsA("GuiObject") then
+                                    d.ZIndex = math.max(d.ZIndex, 50)
+                                    d.Active = true
+                                end
+                            end
+                            clone.Parent = c
+                            FourthBlock.instance = clone
+                            FourthBlock.sourceName = orig.Name
+                            BindAll(clone)
+                            if FourthBlock.applyTint then FourthBlock.applyTint() end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    function StopFourthButton()
+        if not FourthBlock.running then return end
+        FourthBlock.running = false
+        for _, c in ipairs(FourthBlock.connections) do pcall(function() c:Disconnect() end) end
+        FourthBlock.connections = {}
+        local b = FourthBlock.instance
+        if b then pcall(function() b:Destroy() end) end
+        FourthBlock.instance = nil
+        FourthBlock.sourceName = nil
+        FourthBlock.cachedPos = nil; FourthBlock.cachedSize = nil
+    end
 end
+
+local secBtn = tabAutoBlock:Section({ Title = "On-Screen Button", Opened = true })
+secBtn:Toggle({
+    Title = "Auto Block Button (on-screen)", Type = "Checkbox", Flag = "abButtonOn", Default = false,
+    Callback = function(v)
+        pcall(function()
+            if v then StartFourthButton() else StopFourthButton() end
+        end)
+    end
+})
+end
+
+-- ============================================================
+-- TWO TIME TAB — Auto Backstab engine
+-- ============================================================
+do
+local tabTwoTime = win:Tab({ Title = "Two Time", Icon = "knife" })
+
+-- ── BS engine ──
+local BS = {
+    Enabled        = false,
+    AutoStuds      = false,
+    DetectPing     = false,
+    MoreDirect     = false,
+    MoreDirectRN   = false,
+    MoreDirectEnd  = false,
+    DistCheck      = false,
+    DistCheckStuds = 7,
+    StartDelay     = 0.05,
+    Duration       = 0.2,
+    BehindStuds    = 4,
+    AutoStandStuds = 5.5,
+    AutoRunStuds   = 3.4,
+    DashstabEnabled= false,
+    DsStartDelay   = 0.1,
+    Running        = false,
+    Doitmate       = false,
+    Speed          = nil,
+    TargetAnimId   = "100725497418533",
+    DashstabAnimId = "89448354637442",
+}
+
+local function BS_RefreshSpeed()
+    local char = lp.Character
+    if char then
+        local sm = char:FindFirstChild("SpeedMultipliers")
+        if sm then BS.Speed = sm:FindFirstChild("Sprinting") end
+    end
+end
+BS_RefreshSpeed()
+lp.CharacterAdded:Connect(function() task.wait(0.5); BS_RefreshSpeed() end)
+
+local function BS_GetFirstKiller()
+    local kf = getTeamFolder("Killers")
+    if not kf then return nil end
+    for _, inst in ipairs(kf:GetDescendants()) do
+        if inst:IsA("Model") then
+            local hum = inst:FindFirstChildOfClass("Humanoid")
+            local hrp = inst:FindFirstChild("HumanoidRootPart")
+            if hum and hrp and hum.Health > 0 then return inst end
+        end
+    end
+    return nil
+end
+
+local function BS_GetPing()
+    local ok, val = pcall(function() return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() end)
+    if ok and val then return val end
+    local ok2, val2 = pcall(function() return lp:GetNetworkPing() * 1000 end)
+    if ok2 and val2 then return val2 end
+    return 20
+end
+
+local function BS_RunPlaceSequence()
+    if not BS.Enabled or BS.Running then return end
+    BS.Running = true
+    local char = lp.Character or lp.CharacterAdded:Wait()
+    task.wait(BS.StartDelay)
+    if not char or not char.Parent then BS.Running = false; return end
+    local place = Instance.new("Part")
+    place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 1
+    place.CanCollide = false; place.Anchored = true; place.Parent = char
+    local oldPP = char.PrimaryPart
+    local oldSpeed = BS.Speed and BS.Speed.Value or 16
+    if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
+    local st = os.clock()
+    while os.clock() - st < BS.Duration do
+        if not char.Parent or not place.Parent or not BS.Enabled then break end
+        if BS.Speed then BS.Speed.Value = 0 end
+        BS.Doitmate = true
+        svc.Run.PreRender:Wait()
+    end
+    if place and place.Parent then place:Destroy() end
+    if char and char.Parent then char.PrimaryPart = oldPP end
+    if BS.Speed then BS.Speed.Value = oldSpeed end
+    BS.Doitmate = false
+    if BS.MoreDirect then
+        BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectEnd = true; BS.MoreDirectRN = false; task.wait(0.01); BS.MoreDirectEnd = false
+    end
+    BS.Running = false
+end
+
+local function BS_RunDashstabSequence()
+    if not BS.DashstabEnabled or BS.Running then return end
+    BS.Running = true
+    local char = lp.Character or lp.CharacterAdded:Wait()
+    task.wait(BS.DsStartDelay)
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not char or not char.Parent or not hrp then BS.Running = false; return end
+    local place = Instance.new("Part")
+    place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 1
+    place.CanCollide = false; place.Anchored = true; place.Parent = char
+    local oldPP = char.PrimaryPart
+    local oldSpeed = BS.Speed and BS.Speed.Value or 16
+    if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
+    local st = os.clock()
+    while os.clock() - st < BS.Duration do
+        if not char.Parent or not place.Parent or not BS.DashstabEnabled then break end
+        if BS.Speed then BS.Speed.Value = 0 end
+        BS.Doitmate = true
+        svc.Run.PreRender:Wait()
+    end
+    if BS.Speed then BS.Speed.Value = oldSpeed end
+    BS.Doitmate = false
+    if BS.MoreDirect then
+        BS.MoreDirectRN = true; task.wait(0.001); BS.MoreDirectEnd = true; BS.MoreDirectRN = false; task.wait(0.001); BS.MoreDirectEnd = false
+    end
+    if place and place.Parent then place:Destroy() end
+    if char and char.Parent then char.PrimaryPart = oldPP end
+    BS.Running = false
+end
+
+-- Network hook for position spoof
+pcall(function()
+    local NetworkModuleAB = require(svc.RS:WaitForChild("Modules"):WaitForChild("Network"):WaitForChild("Network"))
+    local CharReplicationAB = require(svc.RS:WaitForChild("Systems"):WaitForChild("Player"):WaitForChild("Game"):WaitForChild("CharacterReplication"))
+    if typeof(hookfunction) == "function" then
+        local oldFire
+        oldFire = hookfunction(NetworkModuleAB.FireServerConnection, function(self, connectionName, eventType, ...)
+            local args = {...}
+            if connectionName == "UpdateCharacterPosition" then
+                local char = lp.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                local killer = BS_GetFirstKiller()
+                if killer and hrp then
+                    local kHrp = killer:FindFirstChild("HumanoidRootPart")
+                    if kHrp then
+                        local tCF  = kHrp.CFrame * CFrame.new(0, 0, BS.BehindStuds)
+                        local tDir = hrp.CFrame * CFrame.new(0, -90000, 0)
+                        local tEnd = hrp.CFrame * CFrame.new(0, 0, 0)
+                        if BS.MoreDirectRN then
+                            args[1] = CharReplicationAB.Serialize(tDir, hrp.AssemblyLinearVelocity)
+                        elseif BS.MoreDirectEnd then
+                            args[1] = CharReplicationAB.Serialize(tEnd, hrp.AssemblyLinearVelocity)
+                        elseif BS.Doitmate then
+                            args[1] = CharReplicationAB.Serialize(tCF, hrp.AssemblyLinearVelocity)
+                        end
+                    end
+                end
+            end
+            return oldFire(self, connectionName, eventType, unpack(args))
+        end)
+    end
+end)
+
+local function BS_CheckDist(h1, h2, range)
+    if not h1 or not h2 then return false end
+    return (h1.Position - h2.Position).Magnitude <= range
+end
+
+local function BS_HookChar(character)
+    local hum = character:WaitForChild("Humanoid", 5)
+    if not hum then return end
+    local animator = hum:FindFirstChildOfClass("Animator") or hum:FindFirstChild("Animator")
+    if not animator then return end
+    animator.AnimationPlayed:Connect(function(track)
+        if not track or not track.Animation then return end
+        local killer = BS_GetFirstKiller()
+        if not killer then return end
+        local id = tostring(track.Animation.AnimationId or ""):gsub("%D", "")
+        if (id == BS.TargetAnimId or id == "106086955212611") and BS.Enabled then
+            if BS.DistCheck then
+                local hrp  = character:FindFirstChild("HumanoidRootPart")
+                local kHrp = killer:FindFirstChild("HumanoidRootPart")
+                if not BS_CheckDist(hrp, kHrp, BS.DistCheckStuds) then return end
+            end
+            task.spawn(BS_RunPlaceSequence)
+        elseif (id == BS.DashstabAnimId or id == "107640065977686") and BS.DashstabEnabled then
+            if BS.DistCheck then
+                local hrp  = character:FindFirstChild("HumanoidRootPart")
+                local kHrp = killer:FindFirstChild("HumanoidRootPart")
+                if not BS_CheckDist(hrp, kHrp, BS.DistCheckStuds) then return end
+            end
+            task.spawn(BS_RunDashstabSequence)
+        end
+    end)
+end
+
+if lp.Character then task.spawn(BS_HookChar, lp.Character) end
+lp.CharacterAdded:Connect(BS_HookChar)
+
+local lastK, lastKPos, smoothSpd = nil, nil, 0
+svc.Run.Heartbeat:Connect(function(dt)
+    if not BS.AutoStuds then lastK = nil; smoothSpd = 0; return end
+    local killer = BS_GetFirstKiller()
+    if killer then
+        local kHrp = killer:FindFirstChild("HumanoidRootPart")
+        if kHrp then
+            local curPos = kHrp.Position
+            local rawSpd = 0
+            if lastK == killer and lastKPos then
+                local hd = Vector3.new(curPos.X,0,curPos.Z) - Vector3.new(lastKPos.X,0,lastKPos.Z)
+                rawSpd = hd.Magnitude / math.max(dt, 1e-4)
+            end
+            lastK = killer; lastKPos = curPos
+            smoothSpd = smoothSpd + (rawSpd - smoothSpd) * math.min(dt*15, 1)
+            local fs   = math.clamp(smoothSpd, 0, 30)
+            local sRun = BS.AutoRunStuds
+            if BS.DetectPing then
+                local ping = math.max(BS_GetPing(), 20)
+                sRun = BS.AutoRunStuds - ((ping - 20) / 100) * 1.5
+                sRun = math.max(sRun, 1.0)
+            end
+            local slope = (BS.AutoStandStuds - sRun) / 26.0
+            BS.BehindStuds = BS.AutoStandStuds - (fs * slope)
+        else
+            lastK = nil
+        end
+    else
+        lastK = nil; smoothSpd = 0
+    end
+end)
+
+-- ── Two Time UI ──
+local secBS = tabTwoTime:Section({ Title = "Auto Backstab", Opened = true })
+secBS:Toggle({
+    Title = "Auto Backstab (Main)", Type = "Checkbox", Flag = "BS_Enabled", Default = false,
+    Callback = function(v) pcall(function() BS.Enabled = v end) end
+})
+secBS:Slider({
+    Title = "Start Delay (s)", Flag = "BS_StartDelay", Step = 0.01,
+    Value = { Min = 0, Max = 1, Default = 0.05 },
+    Callback = function(v) pcall(function() BS.StartDelay = v end) end
+})
+secBS:Slider({
+    Title = "Duration (s)", Flag = "BS_Duration", Step = 0.01,
+    Value = { Min = 0.05, Max = 1, Default = 0.2 },
+    Callback = function(v) pcall(function() BS.Duration = v end) end
+})
+secBS:Slider({
+    Title = "Behind Studs", Flag = "BS_BehindStuds", Step = 0.1,
+    Value = { Min = 1, Max = 15, Default = 4 },
+    Callback = function(v) pcall(function() BS.BehindStuds = v end) end
+})
+secBS:Toggle({
+    Title = "Distance Check", Type = "Checkbox", Flag = "BS_DistCheck", Default = false,
+    Callback = function(v) pcall(function() BS.DistCheck = v end) end
+})
+secBS:Slider({
+    Title = "Distance Check Studs", Flag = "BS_DistStuds", Step = 1,
+    Value = { Min = 1, Max = 30, Default = 7 },
+    Callback = function(v) pcall(function() BS.DistCheckStuds = v end) end
+})
+secBS:Toggle({
+    Title = "Auto Studs (Speed-based)", Type = "Checkbox", Flag = "BS_AutoStuds", Default = false,
+    Callback = function(v) pcall(function() BS.AutoStuds = v end) end
+})
+secBS:Slider({
+    Title = "Auto Studs Stand", Flag = "BS_AutoStand", Step = 0.1,
+    Value = { Min = 1, Max = 15, Default = 5.5 },
+    Callback = function(v) pcall(function() BS.AutoStandStuds = v end) end
+})
+secBS:Slider({
+    Title = "Auto Studs Run", Flag = "BS_AutoRun", Step = 0.1,
+    Value = { Min = 1, Max = 15, Default = 3.4 },
+    Callback = function(v) pcall(function() BS.AutoRunStuds = v end) end
+})
+secBS:Toggle({
+    Title = "Also Detect Ping", Type = "Checkbox", Flag = "BS_DetectPing", Default = false,
+    Callback = function(v) pcall(function() BS.DetectPing = v end) end
+})
+secBS:Toggle({
+    Title = "More Direct", Type = "Checkbox", Flag = "BS_MoreDirect", Default = false,
+    Callback = function(v) pcall(function() BS.MoreDirect = v end) end
+})
+
+local secDS = tabTwoTime:Section({ Title = "Dashstab", Opened = true })
+secDS:Toggle({
+    Title = "Enable Dashstab", Type = "Checkbox", Flag = "BS_Dashstab", Default = false,
+    Callback = function(v) pcall(function() BS.DashstabEnabled = v end) end
+})
+secDS:Slider({
+    Title = "Dashstab Start Delay (s)", Flag = "BS_DsDelay", Step = 0.01,
+    Value = { Min = 0, Max = 1, Default = 0.1 },
+    Callback = function(v) pcall(function() BS.DsStartDelay = v end) end
+})
+end -- Two Time
 
 -- ============================================================
 -- VEERONICA TAB
