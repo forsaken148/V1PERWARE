@@ -4675,21 +4675,33 @@ do
         end
 
         local toggleLastTick = 0
-        local TOGGLE_COOLDOWN = 0.15
+        local TOGGLE_COOLDOWN = 0.2
         local function Toggle()
             local now = tick()
             if now - toggleLastTick < TOGGLE_COOLDOWN then return end
             toggleLastTick = now
+
+            -- read current state directly from VB table so it's always accurate
             local newVal = not (_VB and _VB.autoBlockOn)
-            SetAutoBlock(newVal)
+
+            -- drive the engine
+            pcall(SetAutoBlock, newVal)
             if _VB then _VB.autoBlockOn = newVal end
-            -- sync the UI checkbox flag
+
+            -- sync WindUI flag + checkbox element if accessible
             pcall(function()
                 if win and win.Flags then win.Flags.abOn = newVal end
             end)
-            task.defer(function()
-                if FourthBlock.applyTint then FourthBlock.applyTint() end
+            pcall(function()
+                -- WindUI stores toggle elements in win.Toggles[flag] on some builds
+                local t = win and win.Toggles and win.Toggles["abOn"]
+                if t and type(t.Set) == "function" then t:Set(newVal) end
             end)
+
+            -- update tint immediately
+            if FourthBlock.applyTint then
+                pcall(FourthBlock.applyTint)
+            end
         end
 
         table.insert(FourthBlock.connections, game:GetService("RunService").RenderStepped:Connect(function()
@@ -4734,16 +4746,50 @@ do
             Toggle()
         end))
 
-        local function BindAll(root)
+        -- Inject a full-size transparent overlay TextButton on top of a gui object.
+        -- The overlay intercepts MouseButton1Click before the game's own handlers,
+        -- calls Toggle, then passes the click through by firing the original button.
+        local function InjectOverlay(root)
             if not root then return end
-            local function tb(obj)
-                if not obj or not obj:IsA("GuiButton") then return end
-                pcall(function() obj.Active = true; obj.Selectable = true end)
-                pcall(function() obj.MouseButton1Click:Connect(Toggle) end)
-                pcall(function() obj.Activated:Connect(Toggle) end)
-            end
-            tb(root)
-            for _, d in ipairs(root:GetDescendants()) do if d:IsA("GuiObject") then tb(d) end end
+            -- Remove any prior overlay
+            local old = root:FindFirstChild("V1PR_ABOverlay")
+            if old then old:Destroy() end
+
+            local overlay = Instance.new("TextButton")
+            overlay.Name = "V1PR_ABOverlay"
+            overlay.Size = UDim2.new(1, 0, 1, 0)
+            overlay.Position = UDim2.new(0, 0, 0, 0)
+            overlay.BackgroundTransparency = 1
+            overlay.Text = ""
+            overlay.ZIndex = 200   -- sit above everything in the clone
+            overlay.AutoButtonColor = false
+            overlay.Parent = root
+
+            overlay.MouseButton1Click:Connect(function()
+                Toggle()
+                -- Also fire the game's real block button so the ability still fires
+                pcall(function()
+                    local m2 = lp.PlayerGui:FindFirstChild("MainUI")
+                    local ac2 = m2 and m2:FindFirstChild("AbilityContainer", true)
+                    local realBtn = ac2 and (ac2:FindFirstChild("Block") or ac2:FindFirstChild("Clone"))
+                    if realBtn then
+                        -- fire via getconnections if available, else simulate click
+                        if typeof(getconnections) == "function" then
+                            for _, conn in ipairs(getconnections(realBtn.MouseButton1Click)) do
+                                pcall(function() conn:Fire() end)
+                            end
+                        else
+                            -- fallback: fire Activated signal
+                            pcall(function()
+                                for _, conn in ipairs(getconnections(realBtn.Activated)) do
+                                    pcall(function() conn:Fire() end)
+                                end
+                            end)
+                        end
+                    end
+                end)
+            end)
+            return overlay
         end
 
         task.spawn(function()
@@ -4761,6 +4807,7 @@ do
                         if blockBtn and cloneBtn and char and char.Name == "007n7" then
                             orig = cloneBtn
                         end
+
                         local e = c:FindFirstChild("FourthBlockAbility")
                         local needsRecreate = false
                         if not e then
@@ -4771,15 +4818,17 @@ do
                             needsRecreate = true
                         elseif FourthBlock.instance ~= e then
                             FourthBlock.instance = e
-                            BindAll(e)
+                            InjectOverlay(e)
                             if FourthBlock.applyTint then FourthBlock.applyTint() end
                         end
+
                         if needsRecreate and orig then
                             if e then pcall(function() e:Destroy() end) end
                             local clone = orig:Clone()
                             clone.Name = "FourthBlockAbility"
                             clone.LayoutOrder = 4
                             if clone:IsA("GuiObject") then clone.ZIndex = 50 end
+                            -- strip text labels so it looks clean
                             for _, d in ipairs(clone:GetDescendants()) do
                                 if d:IsA("TextLabel") or d:IsA("TextButton") then
                                     local t = d.Text:lower()
@@ -4789,13 +4838,12 @@ do
                                 end
                                 if d:IsA("GuiObject") then
                                     d.ZIndex = math.max(d.ZIndex, 50)
-                                    d.Active = true
                                 end
                             end
                             clone.Parent = c
                             FourthBlock.instance = clone
                             FourthBlock.sourceName = orig.Name
-                            BindAll(clone)
+                            InjectOverlay(clone)
                             if FourthBlock.applyTint then FourthBlock.applyTint() end
                         end
                     end
