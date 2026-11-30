@@ -157,7 +157,7 @@ pcall(function()
     win = ui:CreateWindow({
         Title          = "V1PRWARE",
         Icon           = "sparkles",
-        Author         = "V1pr & Mitsuki",
+        Author         = "By Ethan and Luna",
         Folder         = "v1prware",
         Size           = UDim2.fromOffset(350, 480),
         Transparent    = false,
@@ -1890,28 +1890,97 @@ end -- tabKiller
 do -- tabESP
 local tabESP = win:Tab({ Title = "ESP", Icon = "eye" })
 
+-- ── FlexSaken ESP engine ──
 local esp = {
-    enabled = true,
-    highlights = {}, billboards = {}, connections = {}, healthConnections = {},
-    hlMonitorConns = {},
+    enabled = false,
+    highlights = {},
+    billboards = {},
+    connections = {},
+    healthConnections = {},
     scanThread = nil,
-    showKillers = true, showSurvivors = true, showGenerators = true,
-    showItems = true, showStructures = true,
-    maxDistance = 200, transparency = 0.5,
-    scanRate = 1.0,
-    -- cached item/structure lists so we don't GetDescendants every tick
-    cachedItems = {}, cachedStructures = {},
-    itemCacheTime = 0, structCacheTime = 0, cacheLife = 5,
+    labelThread = nil,
+    labelCache = {},
+    showKillers = true,
+    showSurvivors = true,
+    showGenerators = true,
+    showItems = true,
+    showStructures = true,
+    maxDistance = 400,
+    transparency = 0.5,
+    scanRate = 0.75,
 }
 
--- ============================================================
--- GENERATOR LABEL SYSTEM
--- genLabels: obj -> TextLabel   genConns: obj -> {connections}
--- ============================================================
-local genLabels = {}
-local genConns  = {}
+local _cuiRoot = nil
+local _cuiFolder = nil
 
-local function genGetProgress(obj)
+local function getUIRoot()
+    local ok, hui = pcall(function() return gethui and gethui() or nil end)
+    if ok and hui then return hui end
+    local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and cg then return cg end
+    return lp:FindFirstChild("PlayerGui")
+end
+
+local function getUIFolder()
+    if _cuiFolder and _cuiFolder.Parent then return _cuiFolder end
+    _cuiRoot = _cuiRoot or getUIRoot()
+    if not _cuiRoot then return nil end
+    local existing = _cuiRoot:FindFirstChild("V1PR_ESP_Holder")
+    if existing then
+        _cuiFolder = existing
+    else
+        local f = Instance.new("Folder")
+        f.Name = "V1PR_ESP_Holder"
+        pcall(function() f.Parent = _cuiRoot end)
+        _cuiFolder = f
+    end
+    return _cuiFolder
+end
+
+local function ingameFolder()
+    local m = svc.WS:FindFirstChild("Map")
+    return m and m:FindFirstChild("Ingame")
+end
+
+local function mapContent()
+    local ig = ingameFolder()
+    return ig and ig:FindFirstChild("Map")
+end
+
+local function onIngameAdded(cb)
+    local function hookMap(m)
+        m.ChildAdded:Connect(function(c)
+            if c.Name == "Ingame" then cb() end
+        end)
+    end
+    local m = svc.WS:FindFirstChild("Map")
+    if m then hookMap(m) end
+    svc.WS.ChildAdded:Connect(function(c)
+        if c.Name == "Map" then
+            hookMap(c)
+            task.wait(0.5)
+            if c:FindFirstChild("Ingame") then cb() end
+        end
+    end)
+end
+
+local function getTeamESP(name)
+    local root = svc.WS:FindFirstChild("Players")
+    return root and root:FindFirstChild(name)
+end
+
+local espColors = {
+    killer = Color3.fromRGB(255, 50, 50),
+    survivor = Color3.fromRGB(50, 255, 50),
+    generator = Color3.fromRGB(255, 200, 50),
+    item = Color3.fromRGB(50, 200, 255),
+    structure = Color3.fromRGB(255, 150, 50),
+}
+
+local genLabels = {}
+local genConns = {}
+
+local function readProg(obj)
     if not obj or not obj.Parent then return 0 end
     local pv = obj:FindFirstChild("Progress")
     if pv and (pv:IsA("NumberValue") or pv:IsA("IntValue")) then return pv.Value end
@@ -1920,129 +1989,129 @@ local function genGetProgress(obj)
     return 0
 end
 
-local function genBuildText(progress)
-    if progress >= 100 then
-        return "Generator  ✓ DONE  (100%)", Color3.fromRGB(100, 255, 100)
-    end
-    local puzzles = math.floor(progress / 25)
-    return string.format("Generator  %d/4  (%d%%)", puzzles, puzzles * 25),
-           Color3.fromRGB(255, 200, 50)
+local function fmtGen(progress)
+    local pct = math.floor(progress)
+    local col = (pct >= 100) and Color3.fromRGB(100, 255, 100) or Color3.fromRGB(255, 200, 50)
+    return string.format("Generator | %d%%", pct), col
 end
 
-local function genUpdateLabel(obj)
-    if not obj or not obj.Parent then return end
-    local label = genLabels[obj]
-    if not label then
-        local bb = obj:FindFirstChildWhichIsA("BillboardGui")
-        if bb then label = bb:FindFirstChildWhichIsA("TextLabel") end
-        if label then genLabels[obj] = label else return end
-    end
-    if not label.Parent then genLabels[obj] = nil; return end
-    local txt, col = genBuildText(genGetProgress(obj))
-    label.Text = txt; label.TextColor3 = col
-    label.TextSize = 9; label.TextStrokeTransparency = 0.2; label.Visible = true
-end
-
-local function genDisconnectObj(obj)
-    local conns = genConns[obj]
-    if conns then
-        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+local function cleanGen(obj)
+    if genConns[obj] then
+        for _, c in ipairs(genConns[obj]) do pcall(function() c:Disconnect() end) end
         genConns[obj] = nil
     end
-end
-
-local function genRemoveObj(obj)
-    genDisconnectObj(obj)
     genLabels[obj] = nil
 end
 
-local function genWatchGenerator(obj)
+local function refreshGen(obj)
+    if not obj or not obj.Parent then return end
+    local progress = readProg(obj)
+    if progress >= 100 then
+        if esp.highlights[obj] then pcall(function() esp.highlights[obj]:Destroy() end) esp.highlights[obj] = nil end
+        if esp.billboards[obj] then pcall(function() esp.billboards[obj]:Destroy() end) esp.billboards[obj] = nil end
+        cleanGen(obj)
+        return
+    end
+    local label = genLabels[obj]
+    if not label or not label.Parent then
+        local bb = esp.billboards[obj] or obj:FindFirstChildWhichIsA("BillboardGui")
+        if bb then
+            label = bb:FindFirstChildWhichIsA("TextLabel")
+        end
+        if label then
+            local bb2 = label.Parent
+            if bb2 and bb2:IsA("BillboardGui") then
+                bb2.Enabled       = true
+                bb2.AlwaysOnTop   = true
+                bb2.Size          = UDim2.new(0, 160, 0, 18)
+                bb2.SizeOffset    = Vector2.new(0, 0)
+                bb2.StudsOffset   = Vector3.new(0, 4, 0)
+                bb2.MaxDistance   = esp.maxDistance
+                bb2.ClipsDescendants = false
+            end
+            genLabels[obj] = label
+        else
+            return
+        end
+    end
+    local txt, col = fmtGen(progress)
+    label.Text = txt
+    label.TextColor3 = col
+    label.TextScaled = false
+    label.TextWrapped = false
+    label.TextSize = 10
+    label.Font = Enum.Font.Code
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.TextStrokeTransparency = 0.5
+    label.Visible = true
+end
+
+local function watchGen(obj)
     if not obj then return end
-    genDisconnectObj(obj)
+    if genConns[obj] then
+        for _, c in ipairs(genConns[obj]) do pcall(function() c:Disconnect() end) end
+        genConns[obj] = nil
+    end
     local conns = {}
     local pv = obj:FindFirstChild("Progress")
     if pv and (pv:IsA("NumberValue") or pv:IsA("IntValue")) then
         table.insert(conns, pv:GetPropertyChangedSignal("Value"):Connect(function()
-            pcall(genUpdateLabel, obj)
+            pcall(refreshGen, obj)
         end))
     end
-    table.insert(conns, obj.ChildAdded:Connect(function(child)
-        if child.Name == "Progress" and (child:IsA("NumberValue") or child:IsA("IntValue")) then
-            table.insert(conns, child:GetPropertyChangedSignal("Value"):Connect(function()
-                pcall(genUpdateLabel, obj)
+    table.insert(conns, obj.ChildAdded:Connect(function(c)
+        if c.Name == "Progress" and (c:IsA("NumberValue") or c:IsA("IntValue")) then
+            table.insert(conns, c:GetPropertyChangedSignal("Value"):Connect(function()
+                pcall(refreshGen, obj)
             end))
-            pcall(genUpdateLabel, obj)
+            pcall(refreshGen, obj)
         end
     end))
-    table.insert(conns, obj.AttributeChanged:Connect(function(attr)
-        if attr == "Progress" or attr == "Charge" then pcall(genUpdateLabel, obj) end
+    table.insert(conns, obj.AttributeChanged:Connect(function(a)
+        if a == "Progress" or a == "Charge" then pcall(refreshGen, obj) end
     end))
     genConns[obj] = conns
-    pcall(genUpdateLabel, obj)
+    task.defer(function() pcall(refreshGen, obj) end)
+    task.delay(0.2, function() pcall(refreshGen, obj) end)
 end
 
-local function genSetupGenerator(obj, label)
+local function setupGen(obj, label)
     if not obj or not label then return end
     genLabels[obj] = label
     local bb = label.Parent
     if bb and bb:IsA("BillboardGui") then
-        bb.Enabled = true; bb.AlwaysOnTop = true
-        bb.Size = UDim2.new(0, 200, 0, 18); bb.StudsOffset = Vector3.new(0, 4, 0)
+        bb.Enabled = true
+        bb.AlwaysOnTop = true
+        bb.Size = UDim2.new(0, 160, 0, 18)
+        bb.SizeOffset = Vector2.new(0, 0)
+        bb.StudsOffset = Vector3.new(0, 4, 0)
+        bb.ClipsDescendants = false
     end
-    local txt, col = genBuildText(genGetProgress(obj))
-    label.Text = txt; label.TextColor3 = col
-    label.TextSize = 9; label.TextStrokeTransparency = 0.2; label.Visible = true
-    genWatchGenerator(obj)
+    local txt, col = fmtGen(readProg(obj))
+    label.Text = txt
+    label.TextColor3 = col
+    label.TextScaled = false
+    label.TextWrapped = false
+    label.TextSize = 10
+    label.Font = Enum.Font.Code
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.TextStrokeTransparency = 0.5
+    label.Visible = true
+    watchGen(obj)
 end
 
-local function genClearAll()
-    pcall(function()
-        for obj in pairs(genConns) do genDisconnectObj(obj) end
-        -- billboards are destroyed by espClearAll; do NOT destroy labels here
-        genLabels = {}
-        genConns  = {}
-    end)
+local function wipeGens()
+    for obj in pairs(genConns) do
+        for _, c in ipairs(genConns[obj]) do pcall(function() c:Disconnect() end) end
+    end
+    genLabels = {}
+    genConns = {}
 end
 
--- ESP COLORS
-local COLORS = {
-    Killer = Color3.fromRGB(255,50,50), Survivor = Color3.fromRGB(50,255,50),
-    Generator = Color3.fromRGB(255,200,50), Item = Color3.fromRGB(50,200,255),
-    Structure = Color3.fromRGB(255,150,50),
-}
-
-local function espGetTeamFolder(name)
-    local root = svc.WS:FindFirstChild("Players")
-    return root and root:FindFirstChild(name)
-end
-
-local function espGetIngame()
-    local m = svc.WS:FindFirstChild("Map")
-    return m and m:FindFirstChild("Ingame")
-end
-
-local function espGetMapContent()
-    local ig = espGetIngame()
-    return ig and ig:FindFirstChild("Map")
-end
-
-local function espClearAll()
-    pcall(function()
-        for obj, hl in pairs(esp.highlights) do pcall(function() hl:Destroy() end) end
-        esp.highlights = {}
-        for obj, bb in pairs(esp.billboards) do pcall(function() bb:Destroy() end) end
-        esp.billboards = {}
-        for obj, conn in pairs(esp.healthConnections) do pcall(function() conn:Disconnect() end) end
-        esp.healthConnections = {}
-        for _, conn in ipairs(esp.connections) do pcall(function() conn:Disconnect() end) end
-        esp.connections = {}
-        for _, conn in pairs(esp.hlMonitorConns) do pcall(function() conn:Disconnect() end) end
-        esp.hlMonitorConns = {}
-        genClearAll()
-    end)
-end
-
-local function espMakeHighlight(obj, color)
+local function makeHl(obj, color)
+    if not obj or not obj.Parent then return nil end
+    local folder = getUIFolder()
+    if not folder then return nil end
     local hl = Instance.new("Highlight")
     hl.Name = "V1PR_Highlight"
     hl.FillColor = color
@@ -2051,312 +2120,584 @@ local function espMakeHighlight(obj, color)
     hl.OutlineTransparency = 0.1
     hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
     hl.Adornee = obj
-    hl.Parent = obj
+    pcall(function() hl.Parent = folder end)
     return hl
 end
 
-local function espCreate(obj, color, labelText, isCharacter)
-    pcall(function()
-        if not obj or not obj.Parent or esp.highlights[obj] then return end
-        local attach = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Torso") or obj:FindFirstChildWhichIsA("BasePart") or obj:FindFirstChildOfClass("BasePart")
-        if not attach then return end
-
-        local hl = espMakeHighlight(obj, color)
-        local bb = Instance.new("BillboardGui")
-        bb.Adornee = attach
-        bb.Size = UDim2.new(0, 120, 0, 18)
-        bb.StudsOffset = Vector3.new(0, 4, 0)
-        bb.AlwaysOnTop = true
-        bb.MaxDistance = esp.maxDistance
-        bb.Parent = obj
-        
-        local label = Instance.new("TextLabel")
-        label.Size = UDim2.new(1, 0, 1, 0)
-        label.BackgroundTransparency = 1
-        label.Text = labelText or obj.Name
-        label.TextColor3 = color
-        label.TextStrokeColor3 = Color3.new(0, 0, 0)
-        label.TextStrokeTransparency = 0.3
-        label.TextSize = 9
-        label.Font = Enum.Font.GothamBold
-        label.Parent = bb
-        
-        esp.highlights[obj] = hl
-        esp.billboards[obj] = bb
-
-        if esp.hlMonitorConns[obj] then
-            pcall(function() esp.hlMonitorConns[obj]:Disconnect() end)
-        end
-        esp.hlMonitorConns[obj] = obj.ChildRemoved:Connect(function(child)
-            if not esp.enabled or not obj.Parent then return end
-            if child == esp.highlights[obj] or child.Name == "V1PR_Highlight" or child:IsA("Highlight") then
-                task.defer(function()
-                    if not esp.enabled or not obj.Parent or not esp.highlights[obj] then return end
-                    local existing = obj:FindFirstChild("V1PR_Highlight")
-                    if not existing then
-                        local newHl = espMakeHighlight(obj, color)
-                        esp.highlights[obj] = newHl
-                    end
-                end)
-            end
-        end)
-
-        -- Generator label setup
-        if labelText == "Generator" or (not isCharacter and obj.Name == "Generator") then
-            genSetupGenerator(obj, label)
-        end
-
-        if isCharacter then
-            local function updateLabel()
-                if not obj or not obj.Parent then return end
-                local name = labelText or obj.Name
-                local distText = ""
-                local hpText = ""
-                local myChar = lp.Character
-                local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-                if myRoot then
-                    local a = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Torso") or obj:FindFirstChildWhichIsA("BasePart")
-                    if a then distText = string.format("%.0f", (a.Position - myRoot.Position).Magnitude) end
-                end
-                local hum = obj:FindFirstChildOfClass("Humanoid")
-                if hum then hpText = string.format("%d", math.floor(hum.Health)) end
-                if distText ~= "" and hpText ~= "" then label.Text = string.format("%s (%s) %s HP", name, distText, hpText)
-                elseif distText ~= "" then label.Text = string.format("%s (%s)", name, distText)
-                elseif hpText ~= "" then label.Text = string.format("%s %s HP", name, hpText)
-                else label.Text = name end
-            end
-            updateLabel()
-            local hum = obj:FindFirstChildOfClass("Humanoid")
-            if hum then esp.healthConnections[obj] = hum.HealthChanged:Connect(updateLabel) end
-            table.insert(esp.connections, svc.Run.Heartbeat:Connect(function()
-                if esp.enabled and obj and obj.Parent then pcall(updateLabel) end
-            end))
-        end
-
-        table.insert(esp.connections, obj.AncestryChanged:Connect(function()
-            if not obj.Parent then
-                pcall(function()
-                    if esp.highlights[obj] then esp.highlights[obj]:Destroy() end
-                    if esp.billboards[obj] then esp.billboards[obj]:Destroy() end
-                    if esp.healthConnections[obj] then esp.healthConnections[obj]:Disconnect() end
-                    if esp.hlMonitorConns[obj] then esp.hlMonitorConns[obj]:Disconnect() end
-                    genRemoveObj(obj)
-                    esp.highlights[obj] = nil
-                    esp.billboards[obj] = nil
-                    esp.healthConnections[obj] = nil
-                    esp.hlMonitorConns[obj] = nil
-                end)
-            end
-        end))
-    end)
+local function isDup(obj)
+    local p = obj and obj.Parent
+    while p and p ~= svc.WS do
+        if esp.highlights[p] then return true end
+        p = p.Parent
+    end
+    return false
 end
 
--- ESP SCAN
-local function espScan()
-    pcall(function()
-        if not esp.enabled or not lp then return end
-        local myChar = lp.Character
-        local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-        local myPos = myRoot and myRoot.Position or Vector3.new(0,0,0)
-        local toRemove = {}
-        for obj in pairs(esp.highlights) do if not obj or not obj.Parent then table.insert(toRemove, obj) end end
-        for _, obj in ipairs(toRemove) do pcall(function()
-            if esp.highlights[obj] then esp.highlights[obj]:Destroy() end
-            if esp.billboards[obj] then esp.billboards[obj]:Destroy() end
-            if esp.healthConnections[obj] then esp.healthConnections[obj]:Disconnect() end
+local function wipeESP()
+    for _, hl in pairs(esp.highlights) do pcall(function() hl:Destroy() end) end
+    esp.highlights = {}
+    for _, bb in pairs(esp.billboards) do pcall(function() bb:Destroy() end) end
+    esp.billboards = {}
+    for _, c in pairs(esp.healthConnections) do pcall(function() c:Disconnect() end) end
+    esp.healthConnections = {}
+    for _, c in ipairs(esp.connections) do pcall(function() c:Disconnect() end) end
+    esp.connections = {}
+    esp.labelCache = {}
+    wipeGens()
+end
+
+local function addTarget(obj, color, labelText, isChar)
+    if not obj or not obj.Parent then return end
+    if esp.highlights[obj] and esp.highlights[obj].Parent then return end
+    if esp.highlights[obj] then
+        pcall(function() esp.highlights[obj]:Destroy() end)
+        esp.highlights[obj] = nil
+    end
+    if isDup(obj) then return end
+    local attach = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Torso")
+        or obj:FindFirstChildWhichIsA("BasePart") or obj:FindFirstChildOfClass("BasePart")
+    if not attach then return end
+    local hl = makeHl(obj, color)
+    if not hl then return end
+    local bb = Instance.new("BillboardGui")
+    bb.Adornee = attach
+    bb.Size = UDim2.new(0, 140, 0, 18)
+    bb.SizeOffset = Vector2.new(0, 0)
+    bb.StudsOffset = Vector3.new(0, 4, 0)
+    bb.AlwaysOnTop = true
+    bb.ResetOnSpawn = false
+    bb.ClipsDescendants = false
+    bb.MaxDistance = esp.maxDistance
+    bb.Parent = obj
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.TextScaled = false
+    label.TextWrapped = false
+    if isChar then
+        local plr = svc.Players:GetPlayerFromCharacter(obj)
+        local uname = plr and plr.Name or obj.Name
+        label.Text = uname .. " | " .. obj.Name
+    else
+        label.Text = labelText or obj.Name
+    end
+    label.TextColor3 = color
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.TextStrokeTransparency = 0.5
+    label.TextSize = 10
+    label.Font = Enum.Font.Code
+    label.Parent = bb
+    esp.highlights[obj] = hl
+    esp.billboards[obj] = bb
+    if labelText == "Generator" or (not isChar and obj.Name == "Generator") then
+        if readProg(obj) >= 100 then
+            pcall(function() hl:Destroy() end)
+            pcall(function() bb:Destroy() end)
+            esp.highlights[obj] = nil
+            esp.billboards[obj] = nil
+            return
+        end
+        setupGen(obj, label)
+    end
+    if isChar then
+        local plr = svc.Players:GetPlayerFromCharacter(obj)
+        esp.labelCache[obj] = {
+            label = label,
+            uname = plr and plr.Name or obj.Name,
+            cname = obj.Name,
+            hum = obj:FindFirstChildOfClass("Humanoid"),
+            lastH = -1,
+        }
+        local anc
+        anc = obj.AncestryChanged:Connect(function()
+            if obj.Parent then return end
+            if esp.highlights[obj] then pcall(function() esp.highlights[obj]:Destroy() end) end
+            if esp.billboards[obj] then pcall(function() esp.billboards[obj]:Destroy() end) end
+            if esp.healthConnections[obj] then pcall(function() esp.healthConnections[obj]:Disconnect() end) end
+            cleanGen(obj)
             esp.highlights[obj] = nil
             esp.billboards[obj] = nil
             esp.healthConnections[obj] = nil
-        end) end
-        local processed = {}
-        local function addESP(obj, objType, color, label)
-            if not obj or not obj.Parent or processed[obj] or esp.highlights[obj] then return end
-            processed[obj] = true
-            local attach = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Torso") or obj:FindFirstChildWhichIsA("BasePart") or obj:FindFirstChildOfClass("BasePart")
-            if not attach then return end
-            if myRoot and (attach.Position - myPos).Magnitude > esp.maxDistance then return end
-            espCreate(obj, color, label, objType == "Character")
-        end
-        if esp.showKillers then
-            local kf = espGetTeamFolder("Killers")
-            if kf then for _, m in ipairs(kf:GetChildren()) do if m:IsA("Model") and m ~= myChar then local h = m:FindFirstChildOfClass("Humanoid"); if h and h.Health > 0 then addESP(m,"Character",COLORS.Killer,m.Name) end end end end
-        end
-        if esp.showSurvivors then
-            local sf = espGetTeamFolder("Survivors")
-            if sf then for _, m in ipairs(sf:GetChildren()) do if m:IsA("Model") and m ~= myChar then local h = m:FindFirstChildOfClass("Humanoid"); if h and h.Health > 0 then addESP(m,"Character",COLORS.Survivor,m.Name) end end end end
-        end
-        if esp.showGenerators then
-            local mc = espGetMapContent()
-            if mc then
-                for _, o in ipairs(mc:GetChildren()) do
-                    if o.Name == "Generator" and o.Parent then
-                        addESP(o, "Object", COLORS.Generator, "Generator")
-                    end
-                end
-            end
-        end
-        -- Items: rebuild cache every cacheLife seconds to avoid GetDescendants every scan
-        if esp.showItems then
-            local now = tick()
-            if now - esp.itemCacheTime > esp.cacheLife then
-                esp.itemCacheTime = now
-                esp.cachedItems = {}
-                pcall(function()
-                    for _, o in ipairs(svc.WS:GetDescendants()) do
-                        if o.Name == "BloxyCola" or o.Name == "Medkit" then
-                            table.insert(esp.cachedItems, o)
-                        end
-                    end
-                end)
-            end
-            for _, o in ipairs(esp.cachedItems) do addESP(o,"Object",COLORS.Item,o.Name) end
-        end
-        -- Structures: same caching approach
-        if esp.showStructures then
-            local now = tick()
-            if now - esp.structCacheTime > esp.cacheLife then
-                esp.structCacheTime = now
-                esp.cachedStructures = {}
-                pcall(function()
-                    local ig = espGetIngame()
-                    if ig then
-                        for _, o in ipairs(ig:GetChildren()) do
-                            if o.Name == "BuildermanSentry" or o.Name == "SubspaceTripmine" or o.Name == "BuildermanDispenser" then
-                                table.insert(esp.cachedStructures, o)
-                            end
-                        end
-                    end
-                end)
-            end
-            for _, o in ipairs(esp.cachedStructures) do addESP(o,"Object",COLORS.Structure,o.Name) end
-        end
-    end)
-end
-
-local function espStart()
-    pcall(function()
-        espClearAll()
-        esp.enabled = true
-        if esp.scanThread then task.cancel(esp.scanThread) end
-        esp.scanThread = task.spawn(function() while esp.enabled do pcall(espScan); task.wait(esp.scanRate) end end)
-    end)
-end
-
-local function espStop()
-    pcall(function()
-        esp.enabled = false
-        if esp.scanThread then task.cancel(esp.scanThread) end
-        esp.scanThread = nil
-        espClearAll()
-    end)
-end
-
-local function espSetupListeners()
-    pcall(function()
-        if not lp then return end
-        local function onTeamChild(child, team, color)
-            task.wait(0.2)
-            if esp.enabled and child:IsA("Model") and child ~= lp.Character then
-                local h = child:FindFirstChildOfClass("Humanoid")
-                if h and h.Health > 0 and esp["show"..team] then espCreate(child, color, child.Name, true) end
-            end
-        end
-        local kf = espGetTeamFolder("Killers")
-        if kf then table.insert(esp.connections, kf.ChildAdded:Connect(function(c) onTeamChild(c,"Killers",COLORS.Killer) end)) end
-        local sf = espGetTeamFolder("Survivors")
-        if sf then table.insert(esp.connections, sf.ChildAdded:Connect(function(c) onTeamChild(c,"Survivors",COLORS.Survivor) end)) end
-        table.insert(esp.connections, svc.WS.DescendantAdded:Connect(function(o)
-            task.wait(0.1)
-            if esp.enabled then
-                if o.Name == "Generator" and esp.showGenerators then espCreate(o,COLORS.Generator,"Generator")
-                elseif (o.Name == "BloxyCola" or o.Name == "Medkit") and esp.showItems then espCreate(o,COLORS.Item,o.Name)
-                elseif esp.showStructures and (o.Name == "BuildermanSentry" or o.Name == "SubspaceTripmine" or o.Name == "BuildermanDispenser") then espCreate(o,COLORS.Structure,o.Name) end
-            end
-        end))
-    end)
-end
-
-if lp then lp.CharacterAdded:Connect(function() task.wait(2); if esp.enabled then espClearAll(); espStart() end end) end
-
-task.wait(2)
-espSetupListeners()
-if esp.enabled then espStart() end
-
--- Generator label poller — safety net, refreshes all labels every second.
-task.spawn(function()
-    while true do
-        task.wait(1)
-        pcall(function()
-            for obj, label in pairs(genLabels) do
-                if obj and obj.Parent and label and label.Parent then
-                    pcall(genUpdateLabel, obj)
-                else
-                    genRemoveObj(obj)
-                end
-            end
+            esp.labelCache[obj] = nil
+            pcall(function() anc:Disconnect() end)
         end)
     end
+end
+
+local function refreshLabel(obj, data)
+    local hum, label = data.hum, data.label
+    if not obj.Parent or not hum or not hum.Parent or not label or not label.Parent then
+        esp.labelCache[obj] = nil
+        return
+    end
+    if hum.Health > 0 then
+        local hR = math.floor(hum.Health)
+        if hR ~= data.lastH then
+            data.lastH = hR
+            label.Text = data.uname .. " | " .. data.cname .. " | " .. hR .. "Hp"
+        end
+    else
+        if esp.highlights[obj] then pcall(function() esp.highlights[obj]:Destroy() end) esp.highlights[obj] = nil end
+        if esp.billboards[obj] then pcall(function() esp.billboards[obj]:Destroy() end) esp.billboards[obj] = nil end
+        if esp.healthConnections[obj] then pcall(function() esp.healthConnections[obj]:Disconnect() end) esp.healthConnections[obj] = nil end
+        esp.labelCache[obj] = nil
+    end
+end
+
+local function labelLoop()
+    if esp.labelThread then return end
+    esp.labelThread = svc.Run.Heartbeat:Connect(function()
+        if not esp.enabled then return end
+        for obj, data in pairs(esp.labelCache) do
+            refreshLabel(obj, data)
+        end
+    end)
+end
+
+local function stopLabels()
+    if esp.labelThread then
+        esp.labelThread:Disconnect()
+        esp.labelThread = nil
+    end
+end
+
+local function pollTeams()
+    if not esp.enabled or not lp then return end
+    local myChar = lp.Character
+    local dead = {}
+    for obj in pairs(esp.highlights) do
+        if not obj or not obj.Parent then table.insert(dead, obj) end
+    end
+    for _, obj in ipairs(dead) do
+        if esp.highlights[obj] then pcall(function() esp.highlights[obj]:Destroy() end) end
+        if esp.billboards[obj] then pcall(function() esp.billboards[obj]:Destroy() end) end
+        if esp.healthConnections[obj] then pcall(function() esp.healthConnections[obj]:Disconnect() end) end
+        cleanGen(obj)
+        esp.highlights[obj] = nil
+        esp.billboards[obj] = nil
+        esp.healthConnections[obj] = nil
+        esp.labelCache[obj] = nil
+    end
+    local function addPlayer(obj, color, label)
+        if not obj or not obj.Parent or esp.highlights[obj] then return end
+        if obj == myChar then return end
+        local h = obj:FindFirstChildOfClass("Humanoid")
+        if not h or h.Health <= 0 then return end
+        addTarget(obj, color, label, true)
+    end
+    if esp.showKillers then
+        local kf = getTeamESP("Killers")
+        if kf then
+            for _, m in ipairs(kf:GetChildren()) do
+                if m:IsA("Model") then addPlayer(m, espColors.killer, m.Name) end
+            end
+        end
+    end
+    if esp.showSurvivors then
+        local sf = getTeamESP("Survivors")
+        if sf then
+            for _, m in ipairs(sf:GetChildren()) do
+                if m:IsA("Model") then addPlayer(m, espColors.survivor, m.Name) end
+            end
+        end
+    end
+    if esp.showGenerators then
+        local mc = mapContent() or ingameFolder()
+        if mc then
+            for _, o in ipairs(mc:GetChildren()) do
+                if o.Name == "Generator" and o.Parent and not esp.highlights[o] then
+                    if readProg(o) < 100 then
+                        addTarget(o, espColors.generator, "Generator")
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function isItemName(n) return n == "BloxyCola" or n == "Medkit" end
+
+local function hookItems()
+    if esp._itemHook then return end
+    esp._itemHook = svc.WS.DescendantAdded:Connect(function(o)
+        if not esp.enabled or not esp.showItems or not isItemName(o.Name) then return end
+        task.defer(function()
+            if esp.enabled and o.Parent and not esp.highlights[o] then
+                addTarget(o, espColors.item, o.Name)
+            end
+        end)
+    end)
+end
+
+local function unhookItems()
+    if esp._itemHook then pcall(function() esp._itemHook:Disconnect() end) esp._itemHook = nil end
+end
+
+local function scanItems()
+    task.spawn(function()
+        local root = svc.WS
+        local stack = { root }
+        local steps = 0
+        while #stack > 0 and esp.enabled and esp.showItems do
+            local cur = table.remove(stack)
+            for _, c in ipairs(cur:GetChildren()) do
+                local nm = c.Name
+                if isItemName(nm) then
+                    if not esp.highlights[c] then pcall(addTarget, c, espColors.item, nm) end
+                elseif not c:IsA("BasePart") and not (cur == root and (nm == "Players" or c:IsA("Terrain") or c:IsA("Camera"))) then
+                    table.insert(stack, c)
+                end
+                steps += 1
+                if steps % 300 == 0 then task.wait() end
+            end
+        end
+    end)
+end
+
+local function bindIngame()
+    if not lp then return end
+    local function removeObj(obj)
+        if esp.highlights[obj] then pcall(function() esp.highlights[obj]:Destroy() end) end
+        if esp.billboards[obj] then pcall(function() esp.billboards[obj]:Destroy() end) end
+        if esp.healthConnections[obj] then pcall(function() esp.healthConnections[obj]:Disconnect() end) end
+        cleanGen(obj)
+        esp.highlights[obj] = nil
+        esp.billboards[obj] = nil
+        esp.healthConnections[obj] = nil
+        esp.labelCache[obj] = nil
+    end
+    local ig = ingameFolder()
+    if ig then
+        table.insert(esp.connections, ig.DescendantAdded:Connect(function(o)
+            if not esp.enabled then return end
+            if o.Name == "Generator" and esp.showGenerators then
+                task.defer(function()
+                    if esp.enabled and o.Parent and not esp.highlights[o] and readProg(o) < 100 then
+                        addTarget(o, espColors.generator, "Generator")
+                    end
+                end)
+            elseif esp.showStructures and (o.Name == "BuildermanSentry"
+                or o.Name == "SubspaceTripmine" or o.Name == "BuildermanDispenser") then
+                task.defer(function()
+                    if esp.enabled and o.Parent and not esp.highlights[o] then
+                        local tag = (o.Name == "BuildermanSentry" and "Sentry")
+                            or (o.Name == "BuildermanDispenser" and "Dispenser")
+                            or (o.Name == "SubspaceTripmine" and "Tripmine")
+                            or o.Name
+                        addTarget(o, espColors.structure, tag)
+                    end
+                end)
+            end
+        end))
+        table.insert(esp.connections, ig.DescendantRemoving:Connect(function(o)
+            if not (esp.highlights[o] or esp.billboards[o]) then return end
+            task.delay(0.5, function()
+                if o and o.Parent then return end
+                removeObj(o)
+            end)
+        end))
+    end
+end
+
+local function startESP()
+    wipeESP()
+    esp.enabled = true
+    labelLoop()
+    pcall(bindIngame)
+    pcall(hookItems)
+    pcall(pollTeams)
+    if esp.showItems then scanItems() end
+    task.defer(function()
+        if not esp.enabled then return end
+        local ig = ingameFolder()
+        if not ig then return end
+        for _, o in ipairs(ig:GetDescendants()) do
+            if not esp.enabled then return end
+            if o.Name == "Generator" and esp.showGenerators then
+                if not esp.highlights[o] and readProg(o) < 100 then
+                    addTarget(o, espColors.generator, "Generator")
+                end
+            elseif esp.showStructures and (o.Name == "BuildermanSentry"
+                or o.Name == "SubspaceTripmine" or o.Name == "BuildermanDispenser") then
+                if not esp.highlights[o] then
+                    local tag = (o.Name == "BuildermanSentry" and "Sentry")
+                        or (o.Name == "BuildermanDispenser" and "Dispenser")
+                        or (o.Name == "SubspaceTripmine" and "Tripmine")
+                        or o.Name
+                    addTarget(o, espColors.structure, tag)
+                end
+            end
+        end
+    end)
+    if esp.scanThread then task.cancel(esp.scanThread) end
+    esp.scanThread = task.spawn(function()
+        while esp.enabled do
+            pcall(pollTeams)
+            task.wait(esp.scanRate)
+        end
+        esp.scanThread = nil
+    end)
+end
+
+local function stopESP()
+    esp.enabled = false
+    unhookItems()
+    if esp.scanThread then task.cancel(esp.scanThread) end
+    esp.scanThread = nil
+    stopLabels()
+    wipeESP()
+end
+
+if not esp._mapWatch then
+    esp._mapWatch = true
+    onIngameAdded(function()
+        if not esp.enabled then return end
+        task.wait(1.5)
+        if esp.enabled then pcall(startESP) end
+    end)
+end
+
+if lp then lp.CharacterAdded:Connect(function() task.wait(2); if esp.enabled then pcall(startESP) end end) end
+
+-- ── Minion / Ability ESP ──
+local mobOpts = { pizza = false, zombie = false, puddle = false, alpha = 0.25 }
+local mobTrack = { pizza = {}, zombie = {}, puddle = {} }
+
+local function isPlayer(obj)
+    for _, p in ipairs(svc.Players:GetPlayers()) do
+        if p.Character == obj or (p.Character and obj:IsDescendantOf(p.Character)) then return true end
+    end
+    return false
+end
+
+local function syncMobAlpha()
+    for tag, tbl in pairs(mobTrack) do
+        for obj in pairs(tbl) do
+            local h = obj:FindFirstChild(tag .. "_HL")
+            if h then h.FillTransparency = mobOpts.alpha end
+        end
+    end
+end
+
+local function clearMob(tag)
+    for obj in pairs(mobTrack[tag]) do
+        local h = obj:FindFirstChild(tag .. "_HL")
+        if h then h:Destroy() end
+        local b = obj:FindFirstChild(tag .. "_BB")
+        if b then b:Destroy() end
+        if tag == "puddle" then
+            local h2 = obj:FindFirstChild("PuddleHolder")
+            if h2 then h2:Destroy() end
+        end
+    end
+    mobTrack[tag] = {}
+end
+
+local function markMob(obj, color, tag, label, offset)
+    if not obj or mobTrack[tag][obj] or isPlayer(obj) then return end
+    mobTrack[tag][obj] = true
+    local root = obj
+    if obj:IsA("Model") then
+        root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Torso") or obj.PrimaryPart
+        if not root then
+            for _, c in ipairs(obj:GetChildren()) do
+                if c:IsA("BasePart") then root = c; break end
+            end
+        end
+    end
+    local hl = Instance.new("Highlight")
+    hl.Name = tag .. "_HL"
+    hl.FillColor = color
+    hl.FillTransparency = mobOpts.alpha
+    hl.OutlineColor = color
+    hl.OutlineTransparency = 0.1
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = obj
+    hl.Parent = obj
+    if root then
+        local bb = Instance.new("BillboardGui")
+        bb.Name = tag .. "_BB"
+        bb.Adornee = root
+        bb.Size = UDim2.new(0, 140, 0, 20)
+        bb.StudsOffset = Vector3.new(0, offset or 3, 0)
+        bb.AlwaysOnTop = true
+        bb.Parent = obj
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = label
+        lbl.TextColor3 = color
+        lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+        lbl.TextStrokeTransparency = 0.5
+        lbl.TextSize = 11
+        lbl.Font = Enum.Font.Code
+        lbl.Parent = bb
+    end
+    obj.AncestryChanged:Connect(function()
+        if obj.Parent then return end
+        local h2 = obj:FindFirstChild(tag .. "_HL")
+        if h2 then h2:Destroy() end
+        local b2 = obj:FindFirstChild(tag .. "_BB")
+        if b2 then b2:Destroy() end
+        mobTrack[tag][obj] = nil
+    end)
+end
+
+local function markPuddle(part, color, tag, label)
+    if not part or mobTrack[tag][part] or isPlayer(part) then return end
+    mobTrack[tag][part] = true
+    local hl = Instance.new("Highlight")
+    hl.Name = tag .. "_HL"
+    hl.FillColor = color
+    hl.FillTransparency = mobOpts.alpha
+    hl.OutlineColor = color
+    hl.OutlineTransparency = 0.1
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = part
+    hl.Parent = part
+    task.wait(0.05)
+    local radius = math.max(math.max(part.Size.X, part.Size.Z) * 0.5, 3)
+    local holder = Instance.new("Part")
+    holder.Name = "PuddleHolder"
+    holder.Size = Vector3.new(1, 0.1, 1)
+    holder.Transparency = 1
+    holder.CanCollide = false
+    holder.Anchored = true
+    holder.Position = part.Position + Vector3.new(0, 0.05, 0)
+    holder.Parent = part
+    local bc = Instance.new("CylinderHandleAdornment")
+    bc.Name = "PuddleBlack"; bc.Adornee = holder
+    bc.Color3 = Color3.fromRGB(0, 0, 0); bc.Transparency = 0.2
+    bc.Radius = radius; bc.Height = 0.02
+    bc.CFrame = CFrame.Angles(math.rad(90), 0, 0)
+    bc.ZIndex = 5; bc.AlwaysOnTop = true; bc.Parent = holder
+    local ro = Instance.new("CylinderHandleAdornment")
+    ro.Name = "PuddleRed"; ro.Adornee = holder
+    ro.Color3 = Color3.fromRGB(255, 0, 0); ro.Transparency = 0.4
+    ro.Radius = radius + 0.8; ro.Height = 0.02
+    ro.CFrame = CFrame.Angles(math.rad(90), 0, 0)
+    ro.ZIndex = 4; ro.AlwaysOnTop = true; ro.Parent = holder
+    local bb = Instance.new("BillboardGui")
+    bb.Name = tag .. "_BB"; bb.Adornee = holder
+    bb.Size = UDim2.new(0, 130, 0, 18)
+    bb.StudsOffset = Vector3.new(0, 1.5, 0)
+    bb.AlwaysOnTop = true; bb.Parent = holder
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 1, 0); lbl.BackgroundTransparency = 1
+    lbl.Text = label; lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0); lbl.TextStrokeTransparency = 0.5
+    lbl.TextSize = 10; lbl.Font = Enum.Font.Code; lbl.Parent = bb
+    part:GetPropertyChangedSignal("Size"):Connect(function()
+        if not part.Parent then return end
+        local nr = math.max(math.max(part.Size.X, part.Size.Z) * 0.5, 3)
+        bc.Radius = nr; ro.Radius = nr + 0.8
+    end)
+    part.AncestryChanged:Connect(function()
+        if part.Parent then return end
+        hl:Destroy(); holder:Destroy()
+        mobTrack[tag][part] = nil
+    end)
+end
+
+local function isJDPuddle(o)
+    if not o:IsA("BasePart") or o.Name ~= "Shadow" then return false end
+    local p = o.Parent
+    return p and p.Name:find("Shadows$") ~= nil
+end
+
+local function findPizza()
+    if not mobOpts.pizza then return end
+    local ig = ingameFolder(); if not ig then return end
+    for _, o in ipairs(ig:GetDescendants()) do
+        if o.Name == "PizzaDeliveryRig" and o:IsA("Model") and not isPlayer(o) and not mobTrack.pizza[o] then
+            markMob(o, Color3.fromRGB(255, 100, 0), "pizza", "PizzaMinion", 3)
+        end
+    end
+end
+
+local function findZombies()
+    if not mobOpts.zombie then return end
+    local ig = ingameFolder(); if not ig then return end
+    for _, o in ipairs(ig:GetDescendants()) do
+        if o.Name == "1x1x1x1Zombie" and o:IsA("Model") and not isPlayer(o) and not mobTrack.zombie[o] then
+            markMob(o, Color3.fromRGB(80, 255, 120), "zombie", "ZombieMinion", 3)
+        end
+    end
+end
+
+local function findPuddles()
+    if not mobOpts.puddle then return end
+    local ig = ingameFolder(); if not ig then return end
+    for _, o in ipairs(ig:GetDescendants()) do
+        if isJDPuddle(o) and not mobTrack.puddle[o] then
+            markPuddle(o, Color3.fromRGB(255, 50, 50), "puddle", "DigitalFootprint")
+        end
+    end
+end
+
+task.spawn(function()
+    while true do task.wait(3); findPizza(); findZombies(); findPuddles() end
 end)
 
--- ESP UI
+-- ── ESP UI ──
 local mainSection = tabESP:Section({ Title = "Main Settings", Opened = true })
 
 mainSection:Toggle({ Title="Enable ESP", Type="Checkbox", Flag="espEnabled", Default=esp.enabled,
-    Callback=function(on) pcall(function() esp.enabled=on; if on then espStart() else espStop() end end) end })
+    Callback=function(on) pcall(function()
+        if on then startESP() else stopESP() end
+    end) end })
 
 local catSection = tabESP:Section({ Title = "Categories", Opened = true })
 
 catSection:Toggle({ Title="Killers", Type="Checkbox", Flag="espKillers", Default=esp.showKillers,
-    Callback=function(on) pcall(function() esp.showKillers=on; if esp.enabled then espClearAll(); espStart() end end) end })
+    Callback=function(on) pcall(function() esp.showKillers=on; if esp.enabled then startESP() end end) end })
 
 catSection:Toggle({ Title="Survivors", Type="Checkbox", Flag="espSurvivors", Default=esp.showSurvivors,
-    Callback=function(on) pcall(function() esp.showSurvivors=on; if esp.enabled then espClearAll(); espStart() end end) end })
+    Callback=function(on) pcall(function() esp.showSurvivors=on; if esp.enabled then startESP() end end) end })
 
 catSection:Toggle({ Title="Generators", Type="Checkbox", Flag="espGenerators", Default=esp.showGenerators,
-    Callback=function(on) pcall(function() esp.showGenerators=on; if esp.enabled then espClearAll(); espStart() end end) end })
+    Callback=function(on) pcall(function() esp.showGenerators=on; if esp.enabled then startESP() end end) end })
 
 catSection:Toggle({ Title="Items", Type="Checkbox", Flag="espItems", Default=esp.showItems,
-    Callback=function(on) pcall(function() esp.showItems=on; if esp.enabled then espClearAll(); espStart() end end) end })
+    Callback=function(on) pcall(function() esp.showItems=on; if esp.enabled then startESP() end end) end })
 
 catSection:Toggle({ Title="Structures", Type="Checkbox", Flag="espStructures", Default=esp.showStructures,
-    Callback=function(on) pcall(function() esp.showStructures=on; if esp.enabled then espClearAll(); espStart() end end) end })
+    Callback=function(on) pcall(function() esp.showStructures=on; if esp.enabled then startESP() end end) end })
 
 local visSection = tabESP:Section({ Title = "Visual Settings", Opened = true })
 
-visSection:Slider({ Title="Max Distance", Flag="espMaxDistance", Step=10, Value={Min=50,Max=500,Default=esp.maxDistance},
-    Callback=function(v) pcall(function() esp.maxDistance=v; if esp.enabled then espClearAll(); espStart() end end) end })
+visSection:Slider({ Title="Max Distance", Flag="espMaxDistance", Step=10, Value={Min=50,Max=1000,Default=esp.maxDistance},
+    Callback=function(v) pcall(function() esp.maxDistance=v; if esp.enabled then startESP() end end) end })
 
 visSection:Slider({ Title="Highlight Opacity", Flag="espTransparency", Step=0.05, Value={Min=0.1,Max=1.0,Default=esp.transparency},
-    Callback=function(v) pcall(function() esp.transparency=v; if esp.enabled then espClearAll(); espStart() end end) end })
+    Callback=function(v) pcall(function() esp.transparency=v; if esp.enabled then startESP() end end) end })
 
-visSection:Slider({ Title="Scan Rate (s)", Flag="espScanRate", Step=0.5, Value={Min=0.5,Max=5.0,Default=esp.scanRate},
+visSection:Slider({ Title="Scan Rate (s)", Flag="espScanRate", Step=0.25, Value={Min=0.25,Max=5.0,Default=esp.scanRate},
     Callback=function(v) pcall(function()
         esp.scanRate=v
-        -- Restart scan loop with new rate
         if esp.enabled and esp.scanThread then
             task.cancel(esp.scanThread)
-            esp.scanThread = task.spawn(function() while esp.enabled do pcall(espScan); task.wait(esp.scanRate) end end)
+            esp.scanThread = task.spawn(function() while esp.enabled do pcall(pollTeams); task.wait(esp.scanRate) end; esp.scanThread=nil end)
         end
     end) end })
 
-visSection:Button({ Title="Refresh ESP", Callback=function() pcall(function() if esp.enabled then espClearAll(); espStart() end end) end })
+visSection:Button({ Title="Refresh ESP", Callback=function() pcall(function() if esp.enabled then startESP() end end) end })
 
 visSection:Button({ Title="Refresh Generator Labels", Callback=function()
     pcall(function()
         for obj in pairs(genLabels) do
-            if obj and obj.Parent then genWatchGenerator(obj)
-            else genRemoveObj(obj) end
+            if obj and obj.Parent then watchGen(obj) else cleanGen(obj) end
         end
-        local mc = espGetMapContent()
-        if mc then
-            for _, o in ipairs(mc:GetChildren()) do
-                if o.Name == "Generator" and o.Parent then
+        local ig = ingameFolder()
+        if ig then
+            for _, o in ipairs(ig:GetChildren()) do
+                if o.Name == "Generator" and o.Parent and readProg(o) < 100 then
                     if not genLabels[o] then
                         if esp.enabled and not esp.highlights[o] then
-                            espCreate(o, COLORS.Generator, "Generator", false)
+                            addTarget(o, espColors.generator, "Generator")
                         end
                     else
-                        genWatchGenerator(o)
+                        watchGen(o)
                     end
                 end
             end
@@ -2364,117 +2705,26 @@ visSection:Button({ Title="Refresh Generator Labels", Callback=function()
     end)
 end })
 
--- MINION ESP
 local secMinion = tabESP:Section({ Title = "Minion & Ability ESP", Opened = true })
 
-local mset = { pizza=false, zombie=false, puddle=false, transparency=0.25 }
-local tracked = { pizza={}, zombie={}, puddle={} }
+secMinion:Toggle({ Title="c00lkidd Pizza Bots", Type="Checkbox", Flag="espPizza", Default=mobOpts.pizza,
+    Callback=function(on) pcall(function() mobOpts.pizza=on; if on then findPizza() else clearMob("pizza") end end) end })
 
-local function isRealPlayer(obj)
-    for _, p in ipairs(svc.Players:GetPlayers()) do if p.Character == obj or (p.Character and obj:IsDescendantOf(p.Character)) then return true end end
-    return false
-end
+secMinion:Toggle({ Title="1x1x1x1 Zombies", Type="Checkbox", Flag="espZombie", Default=mobOpts.zombie,
+    Callback=function(on) pcall(function() mobOpts.zombie=on; if on then findZombies() else clearMob("zombie") end end) end })
 
-local function addHighlight(obj, color, tag, label, offset)
+secMinion:Toggle({ Title="JD Digital Footprints", Type="Checkbox", Flag="espPuddle", Default=mobOpts.puddle,
+    Callback=function(on) pcall(function() mobOpts.puddle=on; if on then findPuddles() else clearMob("puddle") end end) end })
+
+secMinion:Slider({ Title="Minion Highlight Transparency", Flag="espMinionTrans", Step=0.05, Value={Min=0,Max=1,Default=mobOpts.alpha},
+    Callback=function(v) pcall(function() mobOpts.alpha=v; syncMobAlpha() end) end })
+
+secMinion:Button({ Title="Force Rescan", Callback=function()
     pcall(function()
-        if not obj or tracked[tag][obj] or isRealPlayer(obj) then return end
-        tracked[tag][obj] = true
-        local root = obj
-        if obj:IsA("Model") then root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Torso") or obj.PrimaryPart
-            if not root then for _, c in ipairs(obj:GetChildren()) do if c:IsA("BasePart") then root=c; break end end end end
-        local hl = Instance.new("Highlight"); hl.Name=tag.."_HL"; hl.FillColor=color; hl.FillTransparency=mset.transparency
-        hl.OutlineColor=color; hl.OutlineTransparency=0.1; hl.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Adornee=obj; hl.Parent=obj
-        if root then
-            local bb = Instance.new("BillboardGui"); bb.Name=tag.."_BB"; bb.Adornee=root; bb.Size=UDim2.new(0,130,0,24)
-            bb.StudsOffset=Vector3.new(0,offset or 3,0); bb.AlwaysOnTop=true; bb.Parent=obj
-            local lbl = Instance.new("TextLabel"); lbl.Size=UDim2.new(1,0,1,0); lbl.BackgroundTransparency=1; lbl.Text=label
-            lbl.TextColor3=color; lbl.TextStrokeColor3=Color3.new(0,0,0); lbl.TextStrokeTransparency=0.2
-            lbl.TextSize=12; lbl.Font=Enum.Font.GothamBold; lbl.Parent=bb
-        end
-        obj.AncestryChanged:Connect(function() if obj.Parent then return end
-            local h2 = obj:FindFirstChild(tag.."_HL"); if h2 then h2:Destroy() end
-            local b2 = obj:FindFirstChild(tag.."_BB"); if b2 then b2:Destroy() end
-            tracked[tag][obj] = nil
-        end)
+        clearMob("pizza"); clearMob("zombie"); clearMob("puddle")
+        task.wait(0.1); findPizza(); findZombies(); findPuddles()
     end)
-end
-
-local function updateTransparency()
-    pcall(function()
-        for tag, tbl in pairs(tracked) do for obj in pairs(tbl) do local h=obj:FindFirstChild(tag.."_HL"); if h then h.FillTransparency=mset.transparency end end end
-    end)
-end
-
-local function clearTag(tag)
-    pcall(function()
-        for obj in pairs(tracked[tag]) do
-            local h=obj:FindFirstChild(tag.."_HL"); if h then h:Destroy() end
-            local b=obj:FindFirstChild(tag.."_BB"); if b then b:Destroy() end
-            if tag=="puddle" then local h2=obj:FindFirstChild("PuddleHolder"); if h2 then h2:Destroy() end end
-        end
-        tracked[tag]={}
-    end)
-end
-
-local function addPuddleHighlight(part, color, tag, label)
-    pcall(function()
-        if not part or tracked[tag][part] or isRealPlayer(part) then return end
-        tracked[tag][part] = true
-        local hl = Instance.new("Highlight"); hl.Name=tag.."_HL"; hl.FillColor=color; hl.FillTransparency=mset.transparency
-        hl.OutlineColor=color; hl.OutlineTransparency=0.1; hl.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Adornee=part; hl.Parent=part
-        task.wait(0.05)
-        local radius = math.max(math.max(part.Size.X,part.Size.Z)*0.5,3)
-        local holder = Instance.new("Part"); holder.Name="PuddleHolder"; holder.Size=Vector3.new(1,0.1,1)
-        holder.Transparency=1; holder.CanCollide=false; holder.Anchored=true
-        holder.Position=part.Position+Vector3.new(0,0.05,0); holder.Parent=part
-        local bc = Instance.new("CylinderHandleAdornment"); bc.Name="PuddleBlack"; bc.Adornee=holder
-        bc.Color3=Color3.fromRGB(0,0,0); bc.Transparency=0.2; bc.Radius=radius; bc.Height=0.02
-        bc.CFrame=CFrame.Angles(math.rad(90),0,0); bc.ZIndex=5; bc.AlwaysOnTop=true; bc.Parent=holder
-        local ro = Instance.new("CylinderHandleAdornment"); ro.Name="PuddleRed"; ro.Adornee=holder
-        ro.Color3=Color3.fromRGB(255,0,0); ro.Transparency=0.4; ro.Radius=radius+0.8; ro.Height=0.02
-        ro.CFrame=CFrame.Angles(math.rad(90),0,0); ro.ZIndex=4; ro.AlwaysOnTop=true; ro.Parent=holder
-        local bb = Instance.new("BillboardGui"); bb.Name=tag.."_BB"; bb.Adornee=holder
-        bb.Size=UDim2.new(0,140,0,20); bb.StudsOffset=Vector3.new(0,1.5,0); bb.AlwaysOnTop=true; bb.Parent=holder
-        local lbl = Instance.new("TextLabel"); lbl.Size=UDim2.new(1,0,1,0); lbl.BackgroundTransparency=1
-        lbl.Text=label; lbl.TextColor3=Color3.fromRGB(255,255,255)
-        lbl.TextStrokeColor3=Color3.fromRGB(255,0,0); lbl.TextStrokeTransparency=0.1
-        lbl.TextSize=11; lbl.Font=Enum.Font.GothamBold; lbl.Parent=bb
-        part:GetPropertyChangedSignal("Size"):Connect(function()
-            if not part.Parent then return end
-            local nr = math.max(math.max(part.Size.X,part.Size.Z)*0.5,3)
-            bc.Radius=nr; ro.Radius=nr+0.8
-        end)
-        part.AncestryChanged:Connect(function()
-            if part.Parent then return end
-            hl:Destroy(); holder:Destroy(); tracked[tag][part]=nil
-        end)
-    end)
-end
-
-local function isJohnDoePuddle(o)
-    if not o:IsA("BasePart") or o.Name ~= "Shadow" then return false end
-    local p = o.Parent; return p and p.Name:find("Shadows$") ~= nil
-end
-
-local function scanPizza() pcall(function() if mset.pizza then for _,o in ipairs(svc.WS:GetDescendants()) do if o.Name=="PizzaDeliveryRig" and o:IsA("Model") and not isRealPlayer(o) and not tracked.pizza[o] then addHighlight(o,Color3.fromRGB(255,100,0),"pizza","C00LKIDD PIZZA DELIVERY",3) end end end end) end
-
-local function scanZombie() pcall(function() if mset.zombie then for _,o in ipairs(svc.WS:GetDescendants()) do if o.Name=="1x1x1x1Zombie" and o:IsA("Model") and not isRealPlayer(o) and not tracked.zombie[o] then addHighlight(o,Color3.fromRGB(80,255,120),"zombie","1X1X1X1 ZOMBIE",3) end end end end) end
-
-local function scanPuddles() pcall(function() if mset.puddle then for _,o in ipairs(svc.WS:GetDescendants()) do if isJohnDoePuddle(o) and not tracked.puddle[o] then addPuddleHighlight(o,Color3.fromRGB(255,50,50),"puddle","JOHN DOE PUDDLE") end end end end) end
-
-task.spawn(function() while true do task.wait(3); scanPizza(); scanZombie(); scanPuddles() end end)
-
-secMinion:Toggle({ Title="c00lkidd Pizza Bots", Type="Checkbox", Flag="espPizza", Default=mset.pizza, Callback=function(on) pcall(function() mset.pizza=on; if on then scanPizza() else clearTag("pizza") end end) end })
-
-secMinion:Toggle({ Title="1x1x1x1 Zombies", Type="Checkbox", Flag="espZombie", Default=mset.zombie, Callback=function(on) pcall(function() mset.zombie=on; if on then scanZombie() else clearTag("zombie") end end) end })
-
-secMinion:Toggle({ Title="JD Digital Footprints", Type="Checkbox", Flag="espPuddle", Default=mset.puddle, Callback=function(on) pcall(function() mset.puddle=on; if on then scanPuddles() else clearTag("puddle") end end) end })
-
-secMinion:Slider({ Title="Highlight Transparency", Flag="espMinionTrans", Step=0.05, Value={Min=0,Max=1,Default=mset.transparency}, Callback=function(v) pcall(function() mset.transparency=v; updateTransparency() end) end })
-
-secMinion:Button({ Title="Force Rescan", Callback=function() pcall(function() clearTag("pizza"); clearTag("zombie"); clearTag("puddle"); task.wait(0.1); scanPizza(); scanZombie(); scanPuddles() end) end })
+end })
 
 -- ============================================================
 -- MUSIC TAB
@@ -2724,6 +2974,297 @@ secLMSSurv:Toggle({
         end)
     end
 })
+
+-- Infinite Backpack Stack
+local secBackpack = tabSurvivor:Section({ Title = "Infinite Backpack Stack", Opened = true })
+
+do
+    local env = (typeof(getgenv) == "function" and getgenv()) or _G
+    if type(env.__AERO_INF_BP_UNLOAD) == "function" then
+        pcall(env.__AERO_INF_BP_UNLOAD)
+    end
+
+    local Players = game:GetService("Players")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local RunService = game:GetService("RunService")
+    local UserInputService = game:GetService("UserInputService")
+    local Workspace = game:GetService("Workspace")
+    local CoreGui = game:GetService("CoreGui")
+
+    local LocalPlayer = Players.LocalPlayer
+    if not LocalPlayer then return end
+
+    local NetworkModule, FallbackRemote
+    pcall(function()
+        local modules = ReplicatedStorage:WaitForChild("Modules", 10)
+        local net = modules and modules:WaitForChild("Network", 10)
+        if not net then return end
+        local mod = net:FindFirstChild("Network")
+        if mod then NetworkModule = require(mod) end
+        FallbackRemote = net:FindFirstChild("RemoteEvent")
+    end)
+
+    local function fireServer(name, ...)
+        if NetworkModule and type(NetworkModule.FireServerConnection) == "function" then
+            NetworkModule:FireServerConnection(name, "REMOTE_EVENT", ...)
+        elseif FallbackRemote then
+            FallbackRemote:FireServer(name, ...)
+        end
+    end
+
+    local function triggerPrompt(prompt)
+        if not prompt or not prompt.Parent or not prompt.Enabled then return end
+        if typeof(fireproximityprompt) == "function" then
+            fireproximityprompt(prompt)
+        else
+            prompt:InputHoldBegin()
+            task.defer(function()
+                if prompt and prompt.Parent then prompt:InputHoldEnd() end
+            end)
+        end
+    end
+
+    local function getMatchContext()
+        local char = LocalPlayer.Character
+        if not char then return nil end
+
+        local pf = Workspace:FindFirstChild("Players")
+        local sf = pf and pf:FindFirstChild("Survivors")
+        if not sf or char.Parent ~= sf then return nil end
+
+        local mf = Workspace:FindFirstChild("Map")
+        local ingame = mf and mf:FindFirstChild("Ingame")
+        local map = ingame and ingame:FindFirstChild("Map")
+        if not map then return nil end
+
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not hum or hum.Health <= 0 or not root then return nil end
+
+        return char, root, ingame, map
+    end
+
+    local Enabled, Busy = false, false
+    local LastAttempt, LastTick = 0, 0
+    local ownedMap = {}
+    local savedPos = typeof(env.__INF_BP_BTN_POS) == "UDim2"
+        and env.__INF_BP_BTN_POS or UDim2.new(0.5, -48, 0.22, 0)
+
+    local function findMatchIn(container, rootPos)
+        for _, obj in ipairs(container:GetChildren()) do
+            if obj:IsA("Tool") then
+                local myTool = ownedMap[obj.Name]
+                if myTool then
+                    local iRoot = obj:FindFirstChild("ItemRoot") or obj.PrimaryPart
+                    local prompt = iRoot and iRoot:FindFirstChildOfClass("ProximityPrompt")
+                    if iRoot and prompt and prompt.Enabled
+                        and (iRoot.Position - rootPos).Magnitude <= 11.5 then
+                        return myTool, prompt
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local function performStack(existingTool, groundPrompt)
+        Busy = true
+        LastAttempt = os.clock()
+
+        task.spawn(function()
+            local char = getMatchContext()
+            if not char or not existingTool or not existingTool.Parent then
+                Busy = false
+                return
+            end
+
+            if existingTool.Parent ~= char then
+                fireServer("UpdateItemParent", existingTool)
+                local t0 = os.clock()
+                while existingTool.Parent ~= char and (os.clock() - t0) < 0.4 do
+                    RunService.Heartbeat:Wait()
+                end
+            end
+
+            if existingTool.Parent == char then
+                fireServer("DropItem", existingTool)
+                local droppedPrompt
+                local tDrop = os.clock()
+                while (os.clock() - tDrop) < 0.5 do
+                    local p = existingTool.Parent
+                    if p and p ~= char and p.Name ~= "Backpack" then
+                        local iRoot = existingTool:FindFirstChild("ItemRoot") or existingTool.PrimaryPart
+                        local pr = iRoot and iRoot:FindFirstChildOfClass("ProximityPrompt")
+                        if pr and pr.Enabled then
+                            droppedPrompt = pr
+                            break
+                        end
+                    end
+                    RunService.Heartbeat:Wait()
+                end
+
+                if droppedPrompt then
+                    triggerPrompt(groundPrompt)
+                    triggerPrompt(droppedPrompt)
+                end
+            end
+
+            task.wait(0.15)
+            Busy = false
+        end)
+    end
+
+    local guiParent = (typeof(gethui) == "function" and gethui()) or CoreGui
+    local oldGui = guiParent:FindFirstChild("AeroInfBackpackUI")
+    if oldGui then oldGui:Destroy() end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "AeroInfBackpackUI"
+    screenGui.ResetOnSpawn = false
+    screenGui.IgnoreGuiInset = true
+    screenGui.DisplayOrder = 50
+    screenGui.Parent = guiParent
+
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.Size = UDim2.fromOffset(96, 30)
+    toggleBtn.Position = savedPos
+    toggleBtn.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+    toggleBtn.BackgroundTransparency = 0.25
+    toggleBtn.BorderSizePixel = 0
+    toggleBtn.AutoButtonColor = false
+    toggleBtn.Font = Enum.Font.GothamBlack
+    toggleBtn.TextSize = 13
+    toggleBtn.Visible = false
+    toggleBtn.Parent = screenGui
+
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 7)
+    local stroke = Instance.new("UIStroke", toggleBtn)
+    stroke.Color = Color3.fromRGB(45, 45, 55)
+    stroke.Thickness = 1
+    stroke.Transparency = 0.4
+
+    local function refreshVisual()
+        toggleBtn.Text = Enabled and "STACK: ON" or "STACK: OFF"
+        toggleBtn.TextColor3 = Enabled
+            and Color3.fromRGB(70, 255, 110)
+            or Color3.fromRGB(255, 85, 85)
+    end
+    refreshVisual()
+
+    local activeInput, stateConn, startInputPos, startBtnPos, dragging =
+        nil, nil, nil, nil, false
+
+    local function endActiveInput(fireClick)
+        if not activeInput then return end
+        local wasDrag = dragging
+        if stateConn then
+            pcall(function() stateConn:Disconnect() end)
+            stateConn = nil
+        end
+        activeInput, dragging = nil, false
+        if fireClick and not wasDrag then
+            Enabled = not Enabled
+            refreshVisual()
+        end
+    end
+
+    local c1 = toggleBtn.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        if activeInput then
+            local st = activeInput.UserInputState
+            if st ~= Enum.UserInputState.Begin and st ~= Enum.UserInputState.Change then
+                endActiveInput(false)
+            else
+                return
+            end
+        end
+        activeInput = input
+        startInputPos = input.Position
+        startBtnPos = Vector2.new(toggleBtn.AbsolutePosition.X, toggleBtn.AbsolutePosition.Y)
+        dragging = false
+        stateConn = input.Changed:Connect(function()
+            if input ~= activeInput then return end
+            local st = input.UserInputState
+            if st == Enum.UserInputState.End then
+                endActiveInput(true)
+            elseif st == Enum.UserInputState.Cancel then
+                endActiveInput(false)
+            end
+        end)
+    end)
+
+    local c2 = UserInputService.InputChanged:Connect(function(input)
+        if not activeInput then return end
+        local isTouch = input == activeInput
+        local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement
+        if not (isTouch or isMouse) then return end
+
+        local dx, dy = input.Position.X - startInputPos.X, input.Position.Y - startInputPos.Y
+        if not dragging and (dx * dx + dy * dy) >= 144 then dragging = true end
+        if dragging then
+            local cam = Workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+            savedPos = UDim2.fromOffset(
+                math.clamp(startBtnPos.X + dx, 4, vp.X - toggleBtn.AbsoluteSize.X - 4),
+                math.clamp(startBtnPos.Y + dy, 4, vp.Y - toggleBtn.AbsoluteSize.Y - 4)
+            )
+            env.__INF_BP_BTN_POS = savedPos
+            toggleBtn.Position = savedPos
+        end
+    end)
+
+    local c3 = UserInputService.InputEnded:Connect(function(input)
+        if input == activeInput then endActiveInput(true) end
+    end)
+
+    local hbConn = RunService.Heartbeat:Connect(function()
+        local now = os.clock()
+        if (now - LastTick) < 0.1 then return end
+        LastTick = now
+
+        local char, root, ingame, map = getMatchContext()
+        local active = char ~= nil
+        if toggleBtn.Visible ~= active then toggleBtn.Visible = active end
+        if not active or not Enabled or Busy or (now - LastAttempt) < 0.65 then return end
+
+        table.clear(ownedMap)
+        local hasAny = false
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if bp then
+            for _, item in ipairs(bp:GetChildren()) do
+                if item:IsA("Tool") and item.CanBeDropped then
+                    ownedMap[item.Name] = item
+                    hasAny = true
+                end
+            end
+        end
+        for _, item in ipairs(char:GetChildren()) do
+            if item:IsA("Tool") and item.CanBeDropped then
+                ownedMap[item.Name] = item
+                hasAny = true
+            end
+        end
+        if not hasAny then return end
+
+        local pos = root.Position
+        local myTool, prompt = findMatchIn(ingame, pos)
+        if not myTool then myTool, prompt = findMatchIn(map, pos) end
+        if myTool and prompt then performStack(myTool, prompt) end
+    end)
+
+    env.__AERO_INF_BP_UNLOAD = function()
+        Enabled = false
+        endActiveInput(false)
+        if hbConn then hbConn:Disconnect() end
+        if c1 then c1:Disconnect() end
+        if c2 then c2:Disconnect() end
+        if c3 then c3:Disconnect() end
+        if screenGui then screenGui:Destroy() end
+    end
+end
+
 end
 
 -- ============================================================
@@ -2796,154 +3337,921 @@ secAzureK:Toggle({
 end
 
 -- ============================================================
--- AUTO BLOCK TAB (ported from FlexSaken ViperBlock)
+-- AUTO BLOCK TAB (Forsaken ViperBlock engine — full port)
 -- ============================================================
 do
 local tabAutoBlock = win:Tab({ Title = "Auto Block", Icon = "shield" })
 
--- Minimal VB state compatible with Flex SetAutoBlock patterns
-local VB = {
-    autoBlockOn = false,
-    verifyFacing = true,
-    detectionRange = 20,
-    visionRange = 13.5,
-    visionAngle = 85,
-    blockDelay = 0,
-    blockCooldown = 0.35,
-    noHDTCooldown = false,
-    hdtEnabled = false,
-    hdtMode = "Blatant",
-    showVisionCone = false,
-}
-_G.__VB = VB
+-- ── Vision Cone visual state ──
+local VC = {}
+VC.enabled = false
+VC.range   = 13.5
+VC.angle   = 85
+VC.tipBall   = nil; VC.leftBall  = nil; VC.rightBall = nil
+VC.leftRay   = nil; VC.rightRay  = nil
+VC.leftArc   = nil; VC.rightArc  = nil
+VC.heartbeat = nil
 
-local abConn = nil
-local lastBlock = 0
+local VisualCheckBeam = Instance.new("Part")
+VisualCheckBeam.Name = "V1PR_VCBeam"
+VisualCheckBeam.Anchored = true
+VisualCheckBeam.CanCollide = false
+VisualCheckBeam.CanQuery = false
+VisualCheckBeam.CanTouch = false
+VisualCheckBeam.Transparency = 1
+VisualCheckBeam.Parent = workspace
+local HitboxFolder = Instance.new("Folder")
+HitboxFolder.Name = "V1PR_VBHitboxes"
+HitboxFolder.Parent = workspace
 
-local function abGetClosestKiller()
-    local ch = lp.Character
-    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-    if not hrp then return nil end
-    local kf = getTeamFolder("Killers")
-    if not kf then return nil end
-    local best, bd = nil, math.huge
-    for _, m in ipairs(kf:GetChildren()) do
-        if m:IsA("Model") then
-            local r = m:FindFirstChild("HumanoidRootPart")
-            local h = m:FindFirstChildOfClass("Humanoid")
-            if r and h and h.Health > 0 then
-                local d = (r.Position - hrp.Position).Magnitude
-                if d < bd and d <= VB.detectionRange then bd = d; best = r end
+local SetAutoBlock
+
+-- ── ViperBlock engine ──
+do -- VB scope
+    local VB = {
+        autoBlockOn          = false,
+        verifyFacing         = true,
+        showVisionCone       = false,
+        detectionRange       = 20,
+        visionRange          = 13.5,
+        visionAngle          = 85,
+        blockDelay           = 0,
+        blockCooldown        = 0.35,
+        noHDTCooldown        = false,
+        hdtCooldownChecker   = false,
+        soundIDs = {
+            ["12222208"]=true,["12222216"]=true,["5148302439"]=true,
+            ["18511965048"]=true,["70626755789950"]=true,["70739368096233"]=true,
+            ["71310583817000"]=true,["71805956520207"]=true,["71834552297085"]=true,
+            ["72085713525541"]=true,["72425554233832"]=true,["73662192846371"]=true,
+            ["74809026448465"]=true,["74842815979546"]=true,["75330693422988"]=true,
+            ["76467993976301"]=true,["76959687420003"]=true,["77649238882198"]=true,
+            ["78298577002481"]=true,["79391273191671"]=true,["79612713897495"]=true,
+            ["79980897195554"]=true,["80516583309685"]=true,["80540530406270"]=true,
+            ["81702359653578"]=true,["82221759983649"]=true,["82336352305186"]=true,
+            ["82843272472677"]=true,["84069821282466"]=true,["84116622032112"]=true,
+            ["84307400688050"]=true,["84353899757208"]=true,["85544168523099"]=true,
+            ["85853080745515"]=true,["86174610237192"]=true,["86494585504534"]=true,
+            ["86506028049034"]=true,["86833981571073"]=true,["88589682639517"]=true,
+            ["89004992452376"]=true,["92869747208256"]=true,["93299090238530"]=true,
+            ["93366464803829"]=true,["94273783714662"]=true,["94317217837143"]=true,
+            ["94632255644411"]=true,["95079963655241"]=true,["95863147467940"]=true,
+            ["96117920303138"]=true,["96594507550917"]=true,["98111231282218"]=true,
+            ["98675142200448"]=true,["98733709078792"]=true,["98742773509325"]=true,
+            ["98866992038428"]=true,["99215225043220"]=true,["99829427721752"]=true,
+            ["99856718263455"]=true,["99918466107008"]=true,["100600301396617"]=true,
+            ["101199185291628"]=true,["101553872555606"]=true,["101698569375359"]=true,
+            ["102228729296384"]=true,["103684883268194"]=true,["104625283622511"]=true,
+            ["104910828105172"]=true,["105200830849301"]=true,["105204810054381"]=true,
+            ["105207247877248"]=true,["105316545074913"]=true,["105516183226360"]=true,
+            ["105840448036441"]=true,["106300477136129"]=true,["106836941416453"]=true,
+            ["107345261604889"]=true,["107401225947000"]=true,["107444859834748"]=true,
+            ["108360420637223"]=true,["108610718831698"]=true,["108651070773439"]=true,
+            ["108907358619313"]=true,["109246041199659"]=true,["109348678063422"]=true,
+            ["109431876587852"]=true,["109570290393196"]=true,["110372418055226"]=true,
+            ["111295935549452"]=true,["112395455254818"]=true,["112809109188560"]=true,
+            ["113037804008732"]=true,["113413858159336"]=true,["114481520550129"]=true,
+            ["114506382930939"]=true,["114742322778642"]=true,["115026634746636"]=true,
+            ["115343460993527"]=true,["115678417928765"]=true,["116468089135195"]=true,
+            ["116527305931161"]=true,["116581754553533"]=true,["117173212095661"]=true,
+            ["117231507259853"]=true,["118493324723683"]=true,["118562842802948"]=true,
+            ["119089145505438"]=true,["119583605486352"]=true,["119664480754070"]=true,
+            ["119942598489800"]=true,["120059928759346"]=true,["120749612844426"]=true,
+            ["121853342688333"]=true,["121954639447247"]=true,["122398404613193"]=true,
+            ["123835423223220"]=true,["123923371062204"]=true,["124234993291213"]=true,
+            ["124397369810639"]=true,["124903763333174"]=true,["125213046326879"]=true,
+            ["126131675979001"]=true,["126469686116453"]=true,["127557531826290"]=true,
+            ["127793641088496"]=true,["128195973631079"]=true,["128367348686124"]=true,
+            ["128856426573270"]=true,["131123355704017"]=true,["131406927389838"]=true,
+            ["132160759837000"]=true,["132581672170205"]=true,["133709029886490"]=true,
+            ["134720314512566"]=true,["135256560060972"]=true,["135319730390518"]=true,
+            ["136323728355613"]=true,["136728245733659"]=true,["137809737339569"]=true,
+            ["138047522440301"]=true,["139523195429581"]=true,["139996647355899"]=true,
+            ["140194172008986"]=true,["140242176732868"]=true,["140412278320643"]=true,
+        },
+        hdtEnabled           = false,
+        hdtMode              = "Blatant",
+        hdtFaceKiller        = false,
+        hdtVisual            = false,
+        hdtDuration          = 1,
+        hdtTriggerRadius     = 15,
+        hdtTargetMode        = "Root",
+        hdtPredictTime       = 0.12,
+        hdtSwitchDist        = 8,
+        hdtShowRange         = false,
+        betterEnabled        = false,
+        betterX              = 3,
+        betterY              = 2.5,
+        betterZ              = 4,
+        betterMult           = 2.4,
+        betterSegments       = 14,
+        betterStartDist      = 2.2,
+        betterStepDist       = 0.05,
+        betterPreDelay       = 0.15,
+        betterStagger        = 0.03,
+        betterPredForward    = 1.1,
+        betterPredTurn       = 1.2,
+        lineEnabled          = false,
+        lineLength           = 15,
+        lineRadius           = 1.5,
+        lineDelay            = 0.05,
+        lineFacingDuration   = 0.1,
+        lineMinDot           = 0.5,
+        cinematicEnabled     = false,
+        cinematicText        = "PARRY!",
+        motionAlpha          = 0.22,
+    }
+
+    local vb_lastBlockTick  = 0
+    local vb_soundCooldowns = {}
+    local vb_hookedSounds   = {}
+    local vb_killerMotion   = {}
+    local lb_parts   = {}
+    local lb_animHit = {}
+    local lb_soundHit= {}
+    local lb_facing  = {}
+    local lb_lastFire= 0
+    local vb_hdtSphere = nil
+    local vb_cinematicGui = nil
+
+    _G.__VB = VB
+
+    local function VB_GetLocalHRP()
+        local c = lp.Character
+        return c and c:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function VB_GetLocalHum()
+        local c = lp.Character
+        return c and c:FindFirstChild("Humanoid")
+    end
+
+    local function VB_GetKillersFolder()
+        return getTeamFolder("Killers")
+    end
+
+    local function VB_IsKillerModel(model)
+        if not model then return false end
+        local kf = VB_GetKillersFolder()
+        return kf and model:IsDescendantOf(kf) or false
+    end
+
+    local function VB_GetQueryHitbox(model)
+        if not model then return nil end
+        local qh = model:FindFirstChild("QueryHitbox")
+        if qh and qh:IsA("BasePart") then return qh end
+        for _, c in ipairs(model:GetChildren()) do
+            local qh2 = c:FindFirstChild("QueryHitbox")
+            if qh2 and qh2:IsA("BasePart") then return qh2 end
+        end
+        return nil
+    end
+
+    local function VB_GetKillerHRPOrQH(model)
+        local qh = VB_GetQueryHitbox(model)
+        if qh then return qh.Position, qh end
+        local hrp = model:FindFirstChild("HumanoidRootPart")
+        return hrp and hrp.Position or nil, hrp
+    end
+
+    local function VB_BlockReady()
+        if VB.noHDTCooldown then return true end
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        local mainUI = pg and pg:FindFirstChild("MainUI")
+        if mainUI then
+            local ac = mainUI:FindFirstChild("AbilityContainer")
+            local blk = ac and ac:FindFirstChild("Block")
+            if blk then
+                local cdt = blk:FindFirstChild("CooldownTime")
+                if cdt and cdt:IsA("TextLabel") then
+                    local n = tonumber(cdt.Text:match("[%d%.]+"))
+                    return not n or n <= 0
+                end
             end
         end
+        return tick() - vb_lastBlockTick >= VB.blockCooldown
     end
-    return best
-end
 
-local function abFacing(targetRoot)
-    if not VB.verifyFacing then return true end
-    local ch = lp.Character
-    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-    if not hrp or not targetRoot then return false end
-    local to = (targetRoot.Position - hrp.Position) * Vector3.new(1,0,1)
-    if to.Magnitude < 0.1 then return true end
-    local look = hrp.CFrame.LookVector * Vector3.new(1,0,1)
-    local ang = math.deg(math.acos(math.clamp(look.Unit:Dot(to.Unit), -1, 1)))
-    return ang <= (VB.visionAngle or 85)
-end
+    local function VB_FireBlock()
+        pcall(function()
+            local remote = hbGetRemote()
+            if remote then
+                remote:FireServer("UseActorAbility", { "Block" })
+                remote:FireServer("UseActorAbility", "Block")
+                if typeof(buffer) == "table" and type(buffer.fromstring) == "function" then
+                    remote:FireServer("UseActorAbility", { buffer.fromstring("\3\5\0\0\0Block") })
+                    remote:FireServer("UseActorAbility", { buffer.fromstring("\3\5\0\0Block") })
+                end
+            end
+        end)
+        pcall(function()
+            local net = getNetwork()
+            if net and net.FireServerConnection then
+                net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Block")
+            end
+        end)
+        vb_lastBlockTick = tick()
+    end
 
-local function abFireBlock()
-    local now = tick()
-    if now - lastBlock < (VB.blockCooldown or 0.35) then return end
-    lastBlock = now
-    if VB.blockDelay and VB.blockDelay > 0 then task.wait(VB.blockDelay) end
-    pcall(function()
-        local net = getNetwork()
-        if net and net.FireServerConnection then
-            net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Block")
-            net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "GuestBlocking")
+    local function VB_ShowCinematic()
+        if not VB.cinematicEnabled then return end
+        if vb_cinematicGui then vb_cinematicGui:Destroy(); vb_cinematicGui = nil end
+        local pg = lp:FindFirstChildOfClass("PlayerGui"); if not pg then return end
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "VB_Cinematic"; sg.IgnoreGuiInset = true
+        sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; sg.DisplayOrder = 10000
+        sg.Parent = pg
+        local lbl = Instance.new("TextLabel", sg)
+        lbl.Size = UDim2.new(1,0,0,100); lbl.Position = UDim2.new(0,0,0.4,-50)
+        lbl.BackgroundTransparency = 1; lbl.Text = VB.cinematicText
+        lbl.TextColor3 = Color3.new(1,1,1); lbl.TextStrokeColor3 = Color3.new(0,0,0)
+        lbl.TextStrokeTransparency = 0.3; lbl.TextSize = 60; lbl.Font = Enum.Font.GothamBold
+        lbl.TextScaled = true; lbl.RichText = true
+        vb_cinematicGui = sg
+        task.delay(1.5, function()
+            if vb_cinematicGui == sg then sg:Destroy(); vb_cinematicGui = nil end
+        end)
+    end
+
+    local function VB_FacingCheck(killerHRP, myHRP)
+        if not VB.verifyFacing then return true end
+        if not killerHRP or not myHRP then return true end
+        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
+        if dist2 < 5 then return true end
+        local toMe = (myHRP.Position - killerHRP.Position).Unit
+        local look  = killerHRP.CFrame.LookVector
+        local halfAng = math.rad(VB.visionAngle / 2)
+        return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_RunHDT(killerModel)
+        if not VB.hdtEnabled or not killerModel then return end
+        local myHRP = VB_GetLocalHRP()
+        local myHum = VB_GetLocalHum()
+        if not myHRP or not myHum then return end
+        local _, targetPart = VB_GetKillerHRPOrQH(killerModel)
+        if not targetPart then return end
+
+        local dist = (targetPart.Position - myHRP.Position).Magnitude
+        local mode = VB.hdtMode
+        if mode == "Smart" then
+            mode = dist <= VB.hdtSwitchDist and "Legit" or "Blatant"
+        elseif mode == "Hitbox" then
+            local hb2 = killerModel:FindFirstChild("Hitboxes")
+            if not hb2 then mode = "Blatant" end
         end
-        local remote = hbGetRemote()
-        if remote then
-            -- client-side ability visual only; real block is server-fired above
-        end
-    end)
-end
 
-local function abStart()
-    if abConn then return end
-    abConn = svc.Run.Heartbeat:Connect(function()
+        local beamPart = nil
+        if VB.hdtVisual then
+            beamPart = Instance.new("Part")
+            beamPart.Anchored = true; beamPart.CanCollide = false
+            beamPart.Material = Enum.Material.Neon; beamPart.Transparency = 0.3
+            beamPart.Color = Color3.fromRGB(255,215,0); beamPart.Parent = workspace
+            task.delay(VB.hdtDuration + 0.15, function()
+                if beamPart and beamPart.Parent then beamPart:Destroy() end
+            end)
+        end
+
+        local savedSpeed = myHum.WalkSpeed
+        local savedRotate = myHum.AutoRotate
+        local now2 = tick()
+
+        if mode == "Legit" then
+            myHum.AutoRotate = false
+            myHum.WalkSpeed = 140
+            local conn2
+            conn2 = svc.Run.Heartbeat:Connect(function()
+                if tick() - now2 >= VB.hdtDuration or not VB.hdtEnabled or not targetPart.Parent or not myHum.Parent then
+                    conn2:Disconnect()
+                    myHum.WalkSpeed = savedSpeed; myHum.AutoRotate = savedRotate
+                    return
+                end
+                local motion = vb_killerMotion[killerModel]
+                local vel2 = motion and motion.vel or Vector3.zero
+                local predPos = targetPart.Position + vel2 * VB.hdtPredictTime
+                local delta2 = predPos - myHRP.Position
+                if delta2.Magnitude > 0.1 then myHum:MoveTo(predPos) end
+                if VB.hdtFaceKiller and delta2.Magnitude > 0.1 then
+                    myHRP.CFrame = myHRP.CFrame:Lerp(CFrame.new(myHRP.Position, myHRP.Position + delta2.Unit), 0.35)
+                end
+                if beamPart and myHRP.Parent and targetPart.Parent then
+                    local mid2 = (myHRP.Position + targetPart.Position) * 0.5
+                    local len2 = (targetPart.Position - myHRP.Position).Magnitude
+                    beamPart.Size = Vector3.new(0.3,0.3,len2)
+                    beamPart.CFrame = CFrame.new(mid2, targetPart.Position)
+                end
+            end)
+        else
+            myHum.WalkSpeed = 0; myHum.AutoRotate = false
+            local conn2
+            conn2 = svc.Run.Heartbeat:Connect(function()
+                if tick() - now2 >= VB.hdtDuration or not VB.hdtEnabled or not targetPart.Parent or not myHRP.Parent then
+                    conn2:Disconnect()
+                    myHRP.AssemblyLinearVelocity = Vector3.zero
+                    myHum.WalkSpeed = savedSpeed; myHum.AutoRotate = savedRotate
+                    return
+                end
+                local motion = vb_killerMotion[killerModel]
+                local vel2 = motion and motion.vel or Vector3.zero
+                local delta2 = targetPart.Position + vel2 * VB.hdtPredictTime - myHRP.Position
+                if delta2.Magnitude > 0.1 then
+                    local spd2 = math.min(150, delta2.Magnitude * 12)
+                    local av2 = myHRP.AssemblyLinearVelocity
+                    local d2 = delta2.Unit * spd2
+                    myHRP.AssemblyLinearVelocity = Vector3.new(d2.X, av2.Y, d2.Z)
+                else
+                    local av2 = myHRP.AssemblyLinearVelocity
+                    myHRP.AssemblyLinearVelocity = Vector3.new(0, av2.Y, 0)
+                end
+                if VB.hdtFaceKiller and delta2.Magnitude > 0.1 then
+                    myHRP.CFrame = myHRP.CFrame:Lerp(CFrame.new(myHRP.Position, myHRP.Position + delta2.Unit), 0.4)
+                end
+                if beamPart and myHRP.Parent and targetPart.Parent then
+                    local mid2 = (myHRP.Position + targetPart.Position) * 0.5
+                    local len2 = (targetPart.Position - myHRP.Position).Magnitude
+                    beamPart.Size = Vector3.new(0.3,0.3,len2)
+                    beamPart.CFrame = CFrame.new(mid2, targetPart.Position)
+                end
+            end)
+        end
+    end
+
+    local function VB_BetterDetection(killerModel)
+        if not VB.betterEnabled or not killerModel then return end
+        local myHRP = VB_GetLocalHRP(); if not myHRP then return end
+        local motion = vb_killerMotion[killerModel]
+        local qhOrHRP = VB_GetQueryHitbox(killerModel) or killerModel:FindFirstChild("HumanoidRootPart")
+        if not qhOrHRP then return end
+
+        local size = Vector3.new(VB.betterX, VB.betterY, VB.betterZ) * VB.betterMult
+        local segs = math.max(1, VB.betterSegments)
+        local vel3  = motion and motion.vel or Vector3.zero
+        local angV = motion and motion.angVel or 0
+        local pos0 = qhOrHRP.Position
+        local look = qhOrHRP.CFrame.LookVector
+        local fwdPred = vel3:Dot(look) * 0.133 * VB.betterPredForward
+        local sideOffset = (vel3:Dot(qhOrHRP.CFrame.RightVector) * 0.18 + angV * 0.6 * VB.betterPredTurn) * VB.betterPredForward
+
+        task.spawn(function()
+            if VB.betterPreDelay > 0 then task.wait(VB.betterPreDelay) end
+            for i = 1, segs do
+                if not qhOrHRP.Parent then return end
+                local t_ = (i - 1) / math.max(segs - 1, 1)
+                local startD = VB.betterStartDist + (i-1) * VB.betterStepDist + fwdPred
+                local sideD = sideOffset
+                local origin = pos0:Lerp(qhOrHRP.Position, t_ * 0.4)
+                local aimPt  = origin + look * startD + qhOrHRP.CFrame.RightVector * sideD
+                local part = Instance.new("Part")
+                part.Name = "VB_BetterDetect"
+                part.Size = size; part.Anchored = true; part.CanCollide = false
+                part.CanTouch = true; part.Transparency = 0.75
+                part.Color = Color3.fromRGB(0,150,255); part.Material = Enum.Material.ForceField
+                part.CFrame = CFrame.lookAt(aimPt, origin)
+                part.Parent = workspace
+                task.delay(0.15, function() if part.Parent then part:Destroy() end end)
+                if myHRP and myHRP.Parent then
+                    local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
+                    local hs = size * 0.5
+                    if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        VB_FireBlock()
+                        vb_lastBlockTick = tick()
+                        VB_ShowCinematic()
+                        return
+                    end
+                end
+                if VB.betterStagger > 0 and i < segs then task.wait(VB.betterStagger) end
+            end
+        end)
+    end
+
+    local function VB_TryBlockFromSound(killerModel)
         if not VB.autoBlockOn then return end
-        local target = abGetClosestKiller()
-        if target and abFacing(target) then
-            abFireBlock()
+        if not VB_BlockReady() then return end
+        local myHRP = VB_GetLocalHRP(); if not myHRP then return end
+        if not killerModel or not killerModel.Parent then return end
+
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart"); if not killerHRP then return end
+        local distPos, _ = VB_GetKillerHRPOrQH(killerModel)
+        if not distPos then return end
+        local dist = (distPos - myHRP.Position).Magnitude
+
+        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
+        if dist > rangeGate then return end
+        if not VB_FacingCheck(killerHRP, myHRP) then return end
+
+        if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
+            task.spawn(VB_RunHDT, killerModel)
+        end
+
+        if VB.betterEnabled then
+            vb_lastBlockTick = tick()
+            task.spawn(VB_BetterDetection, killerModel)
+        else
+            task.delay(VB.blockDelay, function()
+                if not VB.autoBlockOn or not killerModel.Parent then return end
+                local distCheck = (distPos - myHRP.Position).Magnitude
+                if distCheck > rangeGate then return end
+                VB_FireBlock()
+                VB_ShowCinematic()
+            end)
+        end
+    end
+
+    local function VB_NormSoundId(snd)
+        local raw = tostring(snd.SoundId or "")
+        local n = raw:match("%d+")
+        return n
+    end
+
+    local function VB_HookSound(snd, model)
+        if not snd or not snd:IsA("Sound") or vb_hookedSounds[snd] then return end
+        vb_hookedSounds[snd] = true
+        local id = VB_NormSoundId(snd)
+        if not id then return end
+        if not VB.soundIDs[id] then return end
+
+        local function resolveKiller()
+            local m = model
+            if m and VB_IsKillerModel(m) then return m end
+            m = snd:FindFirstAncestorOfClass("Model")
+            while m do
+                if VB_IsKillerModel(m) then return m end
+                local p = m.Parent
+                m = p and p:FindFirstAncestorOfClass("Model") or nil
+            end
+            local kf = VB_GetKillersFolder()
+            local anchor = snd.Parent
+            if kf and anchor and anchor:IsA("BasePart") then
+                local best2, bestD2 = nil, 40
+                for _, km in ipairs(kf:GetChildren()) do
+                    local hrp2 = km:FindFirstChild("HumanoidRootPart")
+                    if hrp2 then
+                        local d2 = (hrp2.Position - anchor.Position).Magnitude
+                        if d2 < bestD2 then best2, bestD2 = km, d2 end
+                    end
+                end
+                return best2
+            end
+            return model
+        end
+
+        local function onPlay()
+            if not VB.autoBlockOn then return end
+            local m = resolveKiller()
+            if not m then return end
+            local cd = vb_soundCooldowns[snd]
+            if cd and tick() < cd then return end
+            vb_soundCooldowns[snd] = tick() + 0.35
+            task.spawn(VB_TryBlockFromSound, m)
+        end
+
+        snd.Played:Connect(onPlay)
+        pcall(function()
+            snd:GetPropertyChangedSignal("IsPlaying"):Connect(function()
+                if snd.IsPlaying then onPlay() end
+            end)
+        end)
+        snd.Destroying:Connect(function()
+            vb_hookedSounds[snd] = nil
+            vb_soundCooldowns[snd] = nil
+        end)
+        if snd.IsPlaying then task.spawn(onPlay) end
+    end
+
+    local VB_HookKillerModel
+    VB_HookKillerModel = function(model)
+        if not model or not model:IsA("Model") then return end
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("Sound") then pcall(VB_HookSound, d, model) end
+        end
+        model.DescendantAdded:Connect(function(d)
+            if d:IsA("Sound") then pcall(VB_HookSound, d, model) end
+        end)
+        -- Anim hook
+        local hum2 = model:FindFirstChildOfClass("Humanoid")
+        if hum2 then
+            task.defer(function()
+                local animator = hum2:FindFirstChildOfClass("Animator") or hum2:WaitForChild("Animator", 3)
+                if not animator then return end
+                if animator:GetAttribute("VB_AnimHooked") then return end
+                animator:SetAttribute("VB_AnimHooked", true)
+                animator.AnimationPlayed:Connect(function(track)
+                    if not VB.autoBlockOn then return end
+                    local anim2 = track and track.Animation; if not anim2 then return end
+                    local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
+                    if VB.soundIDs[id2] then task.spawn(VB_TryBlockFromSound, model) end
+                end)
+            end)
+        end
+    end
+
+    local function LB_IsInLine(originPos, lookVec, length, radius, targetPos)
+        local delta = targetPos - originPos
+        local proj = delta:Dot(lookVec)
+        if proj < 0 or proj > length then return false end
+        return (delta - lookVec * proj).Magnitude <= radius
+    end
+
+    local function LB_CleanModel(model)
+        if lb_parts[model] then
+            pcall(function() lb_parts[model]:Destroy() end)
+            lb_parts[model] = nil
+        end
+        lb_animHit[model] = nil
+        lb_soundHit[model] = nil
+        lb_facing[model] = nil
+    end
+
+    local function LB_HookAnim(model)
+        if not model then return end
+        local hum2 = model:FindFirstChildOfClass("Humanoid"); if not hum2 then return end
+        local anim2 = hum2:FindFirstChildOfClass("Animator"); if not anim2 then return end
+        anim2.AnimationPlayed:Connect(function(tr)
+            if not tr.Animation then return end
+            local id2 = tr.Animation.AnimationId:match("%d+")
+            if id2 and VB.soundIDs[id2] then
+                lb_animHit[model] = true
+                task.delay(0.6, function() lb_animHit[model] = nil end)
+            end
+        end)
+    end
+
+    svc.Run.RenderStepped:Connect(function(dt)
+        local kf = VB_GetKillersFolder()
+        if not kf then return end
+        for _, model in ipairs(kf:GetChildren()) do
+            local hrp2 = model:FindFirstChild("HumanoidRootPart")
+            if hrp2 then
+                local d2 = vb_killerMotion[model] or {
+                    prevPos = hrp2.Position, prevLook = hrp2.CFrame.LookVector,
+                    vel = Vector3.zero, angVel = 0
+                }
+                local rawV = (hrp2.Position - d2.prevPos) / math.max(dt, 1e-6)
+                d2.vel = d2.vel:Lerp(rawV, VB.motionAlpha)
+                local cosA = math.clamp(d2.prevLook:Dot(hrp2.CFrame.LookVector), -1, 1)
+                local dAng = math.acos(cosA) / math.max(dt, 1e-6)
+                local sign = d2.prevLook:Cross(hrp2.CFrame.LookVector).Y >= 0 and 1 or -1
+                d2.angVel = d2.angVel * (1 - VB.motionAlpha) + dAng * sign * VB.motionAlpha
+                d2.prevPos = hrp2.Position
+                d2.prevLook = hrp2.CFrame.LookVector
+                vb_killerMotion[model] = d2
+            end
         end
     end)
-end
 
-local function abStop()
-    if abConn then abConn:Disconnect(); abConn = nil end
-end
+    svc.Run.RenderStepped:Connect(function()
+        if not VB.lineEnabled then
+            for model in pairs(lb_parts) do LB_CleanModel(model) end
+            return
+        end
+        local myHRP = VB_GetLocalHRP(); if not myHRP then return end
+        local kf = VB_GetKillersFolder(); if not kf then return end
+        local now3 = tick()
+        for _, model in ipairs(kf:GetChildren()) do
+            local killerHRP2 = model:FindFirstChild("HumanoidRootPart")
+            if killerHRP2 then
+                local part = lb_parts[model]
+                if not (part and part.Parent) then
+                    part = Instance.new("Part")
+                    part.Anchored = true; part.CanCollide = false
+                    part.Material = Enum.Material.Neon; part.Transparency = 0.45
+                    part.Parent = workspace
+                    lb_parts[model] = part
+                end
+                local qhOrHRP2 = VB_GetQueryHitbox(model) or killerHRP2
+                local look2 = qhOrHRP2.CFrame.LookVector
+                local halfLen = VB.lineLength / 2
+                local center2 = qhOrHRP2.Position + look2 * halfLen
+                local diam2 = VB.lineRadius * 2
+                part.Size = Vector3.new(diam2, diam2, VB.lineLength)
+                part.CFrame = CFrame.new(center2, center2 + look2)
+                local onLine = LB_IsInLine(qhOrHRP2.Position, look2, VB.lineLength, VB.lineRadius, myHRP.Position)
+                local toMe2 = myHRP.Position - qhOrHRP2.Position
+                local facingOk2 = toMe2.Magnitude > 0.1 and look2:Dot(toMe2.Unit) >= VB.lineMinDot
+                if facingOk2 then
+                    if not lb_facing[model] then lb_facing[model] = now3 end
+                else
+                    lb_facing[model] = nil
+                end
+                local facingDur2 = lb_facing[model] and (now3 - lb_facing[model]) or 0
+                local soundRecent2 = lb_soundHit[model] and (now3 - lb_soundHit[model] <= 0.35)
+                if onLine then
+                    part.Color = Color3.fromRGB(255,40,40)
+                elseif lb_animHit[model] or soundRecent2 then
+                    part.Color = Color3.fromRGB(255,215,0)
+                else
+                    part.Color = Color3.fromRGB(235,235,255)
+                end
+                if onLine and (lb_animHit[model] or soundRecent2) then
+                    if facingDur2 >= VB.lineFacingDuration
+                        and now3 - lb_lastFire >= VB.blockCooldown
+                        and now3 - vb_lastBlockTick >= VB.blockCooldown
+                        and VB_BlockReady() then
+                        lb_lastFire = now3
+                        vb_lastBlockTick = now3
+                        task.delay(VB.lineDelay, function()
+                            if not VB.lineEnabled then return end
+                            local myH2 = VB_GetLocalHRP()
+                            local kH2 = model:FindFirstChild("HumanoidRootPart")
+                            if not (myH2 and kH2) then return end
+                            local qhOrH2b = VB_GetQueryHitbox(model) or kH2
+                            if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            VB_FireBlock()
+                            VB_ShowCinematic()
+                        end)
+                    end
+                end
+            else
+                LB_CleanModel(model)
+            end
+        end
+        for model in pairs(lb_parts) do
+            if not model.Parent then LB_CleanModel(model) end
+        end
+    end)
+
+    svc.Run.RenderStepped:Connect(function()
+        if not VB.hdtShowRange or not VB.hdtEnabled then
+            if vb_hdtSphere then vb_hdtSphere:Destroy(); vb_hdtSphere = nil end
+            return
+        end
+        local myHRP = VB_GetLocalHRP(); if not myHRP then return end
+        if not vb_hdtSphere then
+            vb_hdtSphere = Instance.new("Part")
+            vb_hdtSphere.Anchored = true; vb_hdtSphere.CanCollide = false
+            vb_hdtSphere.Shape = Enum.PartType.Ball; vb_hdtSphere.Transparency = 0.5
+            vb_hdtSphere.Color = Color3.fromRGB(255,255,0); vb_hdtSphere.Material = Enum.Material.ForceField
+            vb_hdtSphere.Parent = workspace
+        end
+        local r3 = VB.hdtTriggerRadius
+        vb_hdtSphere.Size = Vector3.new(r3*2,r3*2,r3*2)
+        vb_hdtSphere.CFrame = CFrame.new(myHRP.Position)
+    end)
+
+    local vb_killersHooked = false
+    local function VB_EnsureKillerWatch()
+        if vb_killersHooked then return end
+        local kf = VB_GetKillersFolder()
+        if not kf then return end
+        vb_killersHooked = true
+        for _, c in ipairs(kf:GetChildren()) do
+            if c:IsA("Model") then
+                pcall(VB_HookKillerModel, c)
+                pcall(LB_HookAnim, c)
+            end
+        end
+        kf.ChildAdded:Connect(function(c)
+            if c:IsA("Model") then
+                task.defer(function()
+                    pcall(VB_HookKillerModel, c)
+                    pcall(LB_HookAnim, c)
+                end)
+            end
+        end)
+        kf.DescendantAdded:Connect(function(d)
+            if d:IsA("Sound") then
+                pcall(VB_HookSound, d, d:FindFirstAncestorOfClass("Model"))
+            end
+        end)
+    end
+    task.spawn(function()
+        for _ = 1, 60 do
+            VB_EnsureKillerWatch()
+            if vb_killersHooked then break end
+            task.wait(0.5)
+        end
+        while true do
+            VB_EnsureKillerWatch()
+            task.wait(2)
+        end
+    end)
+
+    svc.Run.Heartbeat:Connect(function()
+        local kf = VB_GetKillersFolder(); if not kf then return end
+        for _, model in ipairs(kf:GetChildren()) do
+            for _, d in ipairs(model:GetDescendants()) do
+                if d:IsA("Sound") then
+                    local cd = vb_soundCooldowns[d]
+                    if cd and tick() < cd then
+                        lb_soundHit[model] = tick()
+                        break
+                    end
+                end
+            end
+        end
+    end)
+
+    function SetAutoBlock(enabled)
+        enabled = enabled and true or false
+        VB.autoBlockOn = enabled
+        VB_EnsureKillerWatch()
+        if enabled then
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            for model in pairs(lb_parts) do LB_CleanModel(model) end
+        end
+    end
+end -- VB scope
+
+-- ── Auto Block UI (WindUI) ──
+local _VB = _G.__VB
 
 local secCore = tabAutoBlock:Section({ Title = "Core Block", Opened = true })
 secCore:Toggle({
     Title = "Auto Block", Type = "Checkbox", Flag = "abOn", Default = false,
-    Callback = function(on)
+    Callback = function(v)
         pcall(function()
-            VB.autoBlockOn = on
-            if on then abStart() else abStop() end
+            if _VB then _VB.autoBlockOn = v end
+            SetAutoBlock(v)
         end)
     end
 })
 secCore:Toggle({
-    Title = "Verify Facing Check", Type = "Checkbox", Flag = "abVerifyFacing", Default = true,
-    Callback = function(on) pcall(function() VB.verifyFacing = on end) end
+    Title = "Verify Facing Check", Type = "Checkbox", Flag = "VB_VerifyFacing", Default = true,
+    Callback = function(v) pcall(function() if _VB then _VB.verifyFacing = v end end) end
 })
 secCore:Slider({
-    Title = "Detection Range", Flag = "abDetectRange", Step = 1,
+    Title = "Detection Range (studs)", Flag = "VB_DetectRange", Step = 1,
     Value = { Min = 1, Max = 50, Default = 20 },
-    Callback = function(v) pcall(function() VB.detectionRange = v end) end
+    Callback = function(v) pcall(function() if _VB then _VB.detectionRange = v end end) end
 })
 secCore:Slider({
-    Title = "Vision Angle (°)", Flag = "abVisionAngle", Step = 1,
+    Title = "Vision Range (studs)", Flag = "VB_VisionRange", Step = 0.5,
+    Value = { Min = 1, Max = 20, Default = 13.5 },
+    Callback = function(v) pcall(function() if _VB then _VB.visionRange = v end end) end
+})
+secCore:Slider({
+    Title = "Vision Angle (°)", Flag = "VB_VisionAngle", Step = 1,
     Value = { Min = 1, Max = 200, Default = 85 },
-    Callback = function(v) pcall(function() VB.visionAngle = v end) end
+    Callback = function(v) pcall(function() if _VB then _VB.visionAngle = v end end) end
 })
 secCore:Slider({
-    Title = "Block Delay (s)", Flag = "abBlockDelay", Step = 0.05,
+    Title = "Block Delay (s)", Flag = "VB_BlockDelay", Step = 0.05,
     Value = { Min = 0, Max = 2, Default = 0 },
-    Callback = function(v) pcall(function() VB.blockDelay = v end) end
+    Callback = function(v) pcall(function() if _VB then _VB.blockDelay = v end end) end
 })
 secCore:Slider({
-    Title = "Block Cooldown (s)", Flag = "abBlockCooldown", Step = 0.05,
+    Title = "Block Cooldown (s)", Flag = "VB_BlockCooldown", Step = 0.05,
     Value = { Min = 0.05, Max = 2, Default = 0.35 },
-    Callback = function(v) pcall(function() VB.blockCooldown = v end) end
+    Callback = function(v) pcall(function() if _VB then _VB.blockCooldown = v end end) end
+})
+secCore:Toggle({
+    Title = "No HDT Cooldown", Flag = "VB_NoHDTCooldown", Type = "Checkbox", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.noHDTCooldown = v end end) end
 })
 
 local secHDT = tabAutoBlock:Section({ Title = "Hitbox Dragging (HDT)", Opened = true })
 secHDT:Toggle({
-    Title = "Enable HDT", Type = "Checkbox", Flag = "abHDT", Default = false,
-    Callback = function(on) pcall(function() VB.hdtEnabled = on end) end
+    Title = "Enable HDT", Type = "Checkbox", Flag = "VB_HDT", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.hdtEnabled = v end end) end
 })
 secHDT:Dropdown({
-    Title = "HDT Mode", Flag = "abHDTMode",
+    Title = "HDT Mode", Flag = "VB_HDTMode",
     Values = { "Blatant", "Legit", "Hitbox", "Smart" }, Value = "Blatant",
-    Callback = function(v) pcall(function() VB.hdtMode = type(v)=="table" and v[1] or v end) end
+    Callback = function(v) pcall(function() if _VB then _VB.hdtMode = type(v)=="table" and v[1] or v end end) end
 })
 secHDT:Toggle({
-    Title = "No HDT Cooldown", Type = "Checkbox", Flag = "abNoHDTCD", Default = false,
-    Callback = function(on) pcall(function() VB.noHDTCooldown = on end) end
+    Title = "Face Killer During HDT", Type = "Checkbox", Flag = "VB_HDTFace", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.hdtFaceKiller = v end end) end
+})
+secHDT:Toggle({
+    Title = "HDT Visual (Beam)", Type = "Checkbox", Flag = "VB_HDTVisual", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.hdtVisual = v end end) end
+})
+secHDT:Slider({
+    Title = "Drag Duration (s)", Flag = "VB_HDTDuration", Step = 0.05,
+    Value = { Min = 0.05, Max = 2, Default = 1 },
+    Callback = function(v) pcall(function() if _VB then _VB.hdtDuration = v end end) end
+})
+secHDT:Slider({
+    Title = "Trigger Radius (studs)", Flag = "VB_HDTRadius", Step = 1,
+    Value = { Min = 0, Max = 30, Default = 15 },
+    Callback = function(v) pcall(function() if _VB then _VB.hdtTriggerRadius = v end end) end
+})
+secHDT:Dropdown({
+    Title = "Target Mode", Flag = "VB_HDTTarget",
+    Values = { "Root", "Arms", "Random" }, Value = "Root",
+    Callback = function(v) pcall(function() if _VB then _VB.hdtTargetMode = type(v)=="table" and v[1] or v end end) end
+})
+secHDT:Slider({
+    Title = "Prediction Time (s)", Flag = "VB_HDTPred", Step = 0.01,
+    Value = { Min = 0, Max = 0.5, Default = 0.12 },
+    Callback = function(v) pcall(function() if _VB then _VB.hdtPredictTime = v end end) end
+})
+secHDT:Slider({
+    Title = "Switch Distance (Smart)", Flag = "VB_HDTSwitch", Step = 1,
+    Value = { Min = 2, Max = 20, Default = 8 },
+    Callback = function(v) pcall(function() if _VB then _VB.hdtSwitchDist = v end end) end
+})
+secHDT:Toggle({
+    Title = "Show HDT Range", Type = "Checkbox", Flag = "VB_HDTShowRange", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.hdtShowRange = v end end) end
 })
 
-local secLine = tabAutoBlock:Section({ Title = "Line Block / Vision", Opened = true })
+local secBetter = tabAutoBlock:Section({ Title = "Better Detection", Opened = true })
+secBetter:Toggle({
+    Title = "Enable Better Detection", Type = "Checkbox", Flag = "VB_Better", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.betterEnabled = v end end) end
+})
+secBetter:Slider({
+    Title = "Hitbox X", Flag = "VB_BetterX", Step = 0.1,
+    Value = { Min = 0.5, Max = 10, Default = 3 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterX = v end end) end
+})
+secBetter:Slider({
+    Title = "Hitbox Y", Flag = "VB_BetterY", Step = 0.1,
+    Value = { Min = 0.5, Max = 10, Default = 2.5 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterY = v end end) end
+})
+secBetter:Slider({
+    Title = "Hitbox Z (forward)", Flag = "VB_BetterZ", Step = 0.1,
+    Value = { Min = 0.5, Max = 10, Default = 4 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterZ = v end end) end
+})
+secBetter:Slider({
+    Title = "Multiplier", Flag = "VB_BetterMult", Step = 0.1,
+    Value = { Min = 0.5, Max = 5, Default = 2.4 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterMult = v end end) end
+})
+secBetter:Slider({
+    Title = "Segments", Flag = "VB_BetterSegs", Step = 1,
+    Value = { Min = 1, Max = 30, Default = 14 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterSegments = math.floor(v) end end) end
+})
+secBetter:Slider({
+    Title = "Start Distance", Flag = "VB_BetterStart", Step = 0.05,
+    Value = { Min = 0.5, Max = 8, Default = 2.2 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterStartDist = v end end) end
+})
+secBetter:Slider({
+    Title = "Step Distance", Flag = "VB_BetterStep", Step = 0.01,
+    Value = { Min = 0.01, Max = 0.5, Default = 0.05 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterStepDist = v end end) end
+})
+secBetter:Slider({
+    Title = "Pre-Delay (s)", Flag = "VB_BetterPreDelay", Step = 0.01,
+    Value = { Min = 0, Max = 1, Default = 0.15 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterPreDelay = v end end) end
+})
+secBetter:Slider({
+    Title = "Stagger (s)", Flag = "VB_BetterStagger", Step = 0.005,
+    Value = { Min = 0, Max = 0.2, Default = 0.03 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterStagger = v end end) end
+})
+secBetter:Slider({
+    Title = "Prediction Forward", Flag = "VB_BetterPredFwd", Step = 0.05,
+    Value = { Min = 0.1, Max = 3, Default = 1.1 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterPredForward = v end end) end
+})
+secBetter:Slider({
+    Title = "Prediction Turn", Flag = "VB_BetterPredTurn", Step = 0.05,
+    Value = { Min = 0.1, Max = 3, Default = 1.2 },
+    Callback = function(v) pcall(function() if _VB then _VB.betterPredTurn = v end end) end
+})
+
+local secLine = tabAutoBlock:Section({ Title = "Line Block", Opened = true })
 secLine:Toggle({
-    Title = "Show Vision Cone", Type = "Checkbox", Flag = "abShowCone", Default = false,
-    Callback = function(on) pcall(function() VB.showVisionCone = on end) end
+    Title = "Enable Line Block", Type = "Checkbox", Flag = "VB_Line", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.lineEnabled = v end end) end
 })
 secLine:Slider({
-    Title = "Vision Range", Flag = "abVisionRange", Step = 0.5,
-    Value = { Min = 1, Max = 30, Default = 13.5 },
-    Callback = function(v) pcall(function() VB.visionRange = v end) end
+    Title = "Line Length (studs)", Flag = "VB_LineLen", Step = 1,
+    Value = { Min = 2, Max = 40, Default = 15 },
+    Callback = function(v) pcall(function() if _VB then _VB.lineLength = v end end) end
+})
+secLine:Slider({
+    Title = "Line Radius (studs)", Flag = "VB_LineRad", Step = 0.5,
+    Value = { Min = 0.5, Max = 10, Default = 1.5 },
+    Callback = function(v) pcall(function() if _VB then _VB.lineRadius = v end end) end
+})
+secLine:Slider({
+    Title = "Block Delay (s)", Flag = "VB_LineDelay", Step = 0.01,
+    Value = { Min = 0, Max = 1, Default = 0.05 },
+    Callback = function(v) pcall(function() if _VB then _VB.lineDelay = v end end) end
+})
+secLine:Slider({
+    Title = "Anti-Bait Hold (s)", Flag = "VB_LineAntiBait", Step = 0.01,
+    Value = { Min = 0, Max = 0.5, Default = 0.1 },
+    Callback = function(v) pcall(function() if _VB then _VB.lineFacingDuration = v end end) end
+})
+secLine:Slider({
+    Title = "Facing Sensitivity (×0.1)", Flag = "VB_LineDot", Step = 1,
+    Value = { Min = 1, Max = 10, Default = 5 },
+    Callback = function(v) pcall(function() if _VB then _VB.lineMinDot = v / 10 end end) end
+})
+
+local secCinematic = tabAutoBlock:Section({ Title = "Cinematic Text", Opened = true })
+secCinematic:Toggle({
+    Title = "Enable Cinematic Text", Type = "Checkbox", Flag = "VB_Cinematic", Default = false,
+    Callback = function(v) pcall(function() if _VB then _VB.cinematicEnabled = v end end) end
 })
 end
 
