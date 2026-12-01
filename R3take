@@ -1,4 +1,4 @@
-=-- V1PRWARE - Complete Final Version with Error Flashing
+-- V1PRWARE - Complete Final Version with Error Flashing
 print("v1prware loading...")
 
 -- ============================================================
@@ -502,7 +502,7 @@ do
         SG2.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; SG2.Parent = PGui2
         emState.sg = SG2
         local function rnd2(i,r) local c=Instance.new("UICorner"); c.CornerRadius=UDim.new(0,r or 8); c.Parent=i end
-        local function tw2(o,t,p) svc.TS:Create(o,TweenInfo.new(t,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),p):Play() end
+        local function tw2(o,t,p) svc.TweenService:Create(o,TweenInfo.new(t,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),p):Play() end
         -- Toggle button (draggable)
         local Tog2=Instance.new("TextButton"); Tog2.Size=UDim2.new(0,50,0,50); Tog2.Position=UDim2.new(1,-70,1,-70)
         Tog2.Text="🎵"; Tog2.TextSize=24; Tog2.BackgroundColor3=Color3.fromRGB(30,30,40)
@@ -649,6 +649,19 @@ end
 -- ============================================================
 -- GLOBAL TAB
 -- ============================================================
+
+
+shared.spoofActive_set = function(v) spoofActive=v; if v then spoofStart() else spoofStop() end end
+shared.chatForce_set = function(v)
+    chatForceEnabled=v
+    if chatForceConn then chatForceConn:Disconnect(); chatForceConn=nil end
+    if v then enforceChatOn(); chatForceConn=svc.Run.Heartbeat:Connect(enforceChatOn) end
+end
+shared.timerSide_set = function(v) timerSide=v; applyTimerPos() end
+shared.plat_set = function(on, device)
+    if device then platDevice=device end
+    if on ~= nil then platEnabled=on; if on then platStart() else platStop() end end
+end
 
 end -- tabSettings
 do -- tabGlobal
@@ -1247,6 +1260,15 @@ secAutoCollision:Slider({ Title = "Max Distance",  Flag = "acMaxDist", Step = 5,
 -- ============================================================
 -- GENERATOR TAB
 -- ============================================================
+
+
+shared.speedHack = speedHack
+shared.speedStart = speedStart
+shared.speedStop = speedStop
+shared.hb = hb
+shared.hbStart = hbStart
+shared.hbStop = hbStop
+shared.ac = ac
 
 end -- tabGlobal
 do -- tabGen
@@ -2270,6 +2292,21 @@ secBatsAim:Slider({
 -- ESP TAB
 -- ============================================================
 
+
+shared.aim = aim
+shared.abs = abs
+shared.qte = qte
+shared.batsAim = batsAim
+shared.sixerStrafeOn = function() return sixerStrafeOn end
+shared.setSixerStrafe = function(v) sixerStrafeOn = v end
+shared.setCoolkidWSO = function(v) coolkidWSOOn = v end
+shared.setNoliVoid = function(v) noliVoidRushOn = v; if not v and type(noliStop)=="function" then noliStop() end end
+shared.qteStart = qteStart
+shared.qteStop = qteStop
+shared.aimUnlock = aimUnlock
+shared.absStart = absStart
+shared.absStop = absStop
+
 end -- tabKiller
 do -- tabESP
 local tabESP = win:Tab({ Title = "ESP", Icon = "eye" })
@@ -3114,6 +3151,18 @@ end })
 -- MUSIC TAB
 -- ============================================================
 
+
+-- expose ESP API for config apply (locals otherwise trapped in this do-block)
+shared.esp = esp
+shared.mobOpts = mobOpts
+shared.startESP = startESP
+shared.stopESP = stopESP
+shared.syncMobAlpha = syncMobAlpha
+shared.findPizza = findPizza
+shared.findZombies = findZombies
+shared.findPuddles = findPuddles
+shared.clearMob = clearMob
+
 end -- tabESP
 do -- tabMusic
 local tabMusic = win:Tab({ Title = "Music", Icon = "music" })
@@ -3257,6 +3306,12 @@ secLMS:Button({ Title="Preload LMS", Callback=function() pcall(function() for na
 -- ============================================================
 -- SURVIVOR TAB (ported features from FlexSaken)
 -- ============================================================
+
+
+shared.music = music
+shared.musicMonitor = musicMonitor
+shared.musicReset = musicReset
+shared.musicFetchAsync = musicFetchAsync
 
 end -- tabMusic
 do
@@ -5520,72 +5575,196 @@ function applyConfigFromFlags()
         task.wait(0.5)
         if not (win and win.Flags) then return end
         print("[v1prware] Applying config flags...")
-        
-        if win.Flags.spoofActive ~= nil then spoofActive=win.Flags.spoofActive; if spoofActive then spoofStart() else spoofStop() end end
-        if win.Flags.chatForceEnabled ~= nil then chatForceEnabled=win.Flags.chatForceEnabled; if chatForceConn then chatForceConn:Disconnect(); chatForceConn=nil end; if chatForceEnabled then enforceChatOn(); chatForceConn=svc.Run.Heartbeat:Connect(enforceChatOn) end end
-        if win.Flags.timerSide ~= nil then timerSide=type(win.Flags.timerSide)=="table" and win.Flags.timerSide[1] or win.Flags.timerSide; applyTimerPos() end
-        if win.Flags.platEnabled ~= nil then platEnabled=win.Flags.platEnabled; if platEnabled then platStart() else platStop() end end
-        if win.Flags.platDevice ~= nil then platDevice=win.Flags.platDevice end
+        local F = win.Flags
+
+        if F.spoofActive ~= nil and shared.spoofActive_set then shared.spoofActive_set(F.spoofActive) end
+        if F.chatForceEnabled ~= nil and shared.chatForce_set then shared.chatForce_set(F.chatForceEnabled) end
+        if F.timerSide ~= nil and shared.timerSide_set then
+            local side = type(F.timerSide)=="table" and F.timerSide[1] or F.timerSide
+            shared.timerSide_set(side)
+        end
+        if shared.plat_set then
+            shared.plat_set(F.platEnabled, F.platDevice)
+        end
+
         if shared.stam then
             local stam = shared.stam
-            if win.Flags.stamOn ~= nil then stam.on=win.Flags.stamOn end
-            if win.Flags.stamNoLoss ~= nil then stam.noLoss=win.Flags.stamNoLoss end
-            if type(win.Flags.stamLoss)=="number" then stam.loss=win.Flags.stamLoss end
-            if type(win.Flags.stamGain)=="number" then stam.gain=win.Flags.stamGain end
-            if type(win.Flags.stamMax)=="number" then stam.max=win.Flags.stamMax end
-            if type(win.Flags.stamCurrent)=="number" then stam.current=win.Flags.stamCurrent end
-            if win.Flags.stamNegative ~= nil and shared.stamNegSet then shared.stamNegSet(win.Flags.stamNegative) end
-            shared.stamRefresh()
+            if F.stamOn ~= nil then stam.on=F.stamOn end
+            if F.stamNoLoss ~= nil then stam.noLoss=F.stamNoLoss end
+            if type(F.stamLoss)=="number" then stam.loss=F.stamLoss end
+            if type(F.stamGain)=="number" then stam.gain=F.stamGain end
+            if type(F.stamMax)=="number" then stam.max=F.stamMax end
+            if type(F.stamCurrent)=="number" then stam.current=F.stamCurrent end
+            if F.stamNegative ~= nil and shared.stamNegSet then shared.stamNegSet(F.stamNegative) end
+            if shared.stamRefresh then shared.stamRefresh() end
         end
-        if win.Flags.speedOn ~= nil then speedHack.on=win.Flags.speedOn; if speedHack.on then speedStart() end end
-        if type(win.Flags.speedValue)=="number" then speedHack.speed=win.Flags.speedValue; speedHack.lastApplied=0 end
-        if win.Flags.hbOn ~= nil then hb.on=win.Flags.hbOn; if hb.on then hbStart() else hbStop() end end
-        if type(win.Flags.hbStrength)=="number" then hb.strength=win.Flags.hbStrength end
-        if win.Flags.acOn ~= nil then ac.on=win.Flags.acOn; if not ac.on then for k in pairs(ac.active) do ac.active[k]=nil end; ac.chaseTarget=nil; ac.damageTarget=nil end end
-        if type(win.Flags.acStrength)=="number" then ac.strength=win.Flags.acStrength end
-        if type(win.Flags.acMaxDist)=="number" then ac.maxDist=win.Flags.acMaxDist end
+
+        if shared.speedHack then
+            local speedHack = shared.speedHack
+            if F.speedOn ~= nil then
+                speedHack.on = F.speedOn
+                if speedHack.on and shared.speedStart then shared.speedStart()
+                elseif shared.speedStop then shared.speedStop() end
+            end
+            if type(F.speedValue)=="number" then speedHack.speed=F.speedValue; speedHack.lastApplied=0 end
+        end
+
+        if shared.hb then
+            local hb = shared.hb
+            if F.hbOn ~= nil then
+                hb.on = F.hbOn
+                if hb.on and shared.hbStart then shared.hbStart()
+                elseif shared.hbStop then shared.hbStop() end
+            end
+            if type(F.hbStrength)=="number" then hb.strength=F.hbStrength end
+        end
+
+        if shared.ac then
+            local ac = shared.ac
+            if F.acOn ~= nil then
+                ac.on = F.acOn
+                if not ac.on then
+                    for k in pairs(ac.active) do ac.active[k]=nil end
+                    ac.chaseTarget=nil; ac.damageTarget=nil
+                end
+            end
+            if type(F.acStrength)=="number" then ac.strength=F.acStrength end
+            if type(F.acMaxDist)=="number" then ac.maxDist=F.acMaxDist end
+        end
+
         if shared.gen then
             local g = shared.gen
-            if type(win.Flags.genStartDelay)=="number" then g.config.StartDelay=win.Flags.genStartDelay end
-            if type(win.Flags.genFlowMs)=="number" then g.config.ActionDelay=win.Flags.genFlowMs/1000 end
-            if type(win.Flags.genConnectMs)=="number" then g.config.ConnectDelay=win.Flags.genConnectMs/1000 end
-            if type(win.Flags.genGearMs)=="number" then g.config.GearDelay=win.Flags.genGearMs/1000 end
-            if win.Flags.flowOn ~= nil then g.setEnabled(win.Flags.flowOn) end
+            if type(F.genStartDelay)=="number" then g.config.StartDelay=F.genStartDelay end
+            if type(F.genFlowMs)=="number" then g.config.ActionDelay=F.genFlowMs/1000 end
+            if type(F.genConnectMs)=="number" then g.config.ConnectDelay=F.genConnectMs/1000 end
+            if type(F.genGearMs)=="number" then g.config.GearDelay=F.genGearMs/1000 end
+            if F.flowOn ~= nil then g.setEnabled(F.flowOn) end
         end
+
         if shared.fxApply then pcall(shared.fxApply) end
-        if win.Flags.aimOn ~= nil then aim.on=win.Flags.aimOn end
-        if type(win.Flags.aimCooldown)=="number" then aim.cooldown=win.Flags.aimCooldown end
-        if type(win.Flags.aimLockTime)=="number" then aim.lockTime=win.Flags.aimLockTime end
-        if type(win.Flags.aimMaxDist)=="number" then aim.maxDist=win.Flags.aimMaxDist end
-        if type(win.Flags.aimSmooth)=="number" then aim.smooth=win.Flags.aimSmooth end
-        if not aim.on then aimUnlock() end
-        if win.Flags.absOn ~= nil then abs.on=win.Flags.absOn; if abs.on then absStart() else absStop() end end
-        if type(win.Flags.absRange)=="number" then abs.range=win.Flags.absRange end
-        if type(win.Flags.absDur)=="number" then abs.duration=win.Flags.absDur end
-        if win.Flags.sixerStrafeOn ~= nil then sixerStrafeOn=win.Flags.sixerStrafeOn end
-        if win.Flags.coolkidWSOOn ~= nil then coolkidWSOOn=win.Flags.coolkidWSOOn end
-        if win.Flags.noliVoidRushOn ~= nil then noliVoidRushOn=win.Flags.noliVoidRushOn; if not noliVoidRushOn then noliStop() end end
-        if win.Flags.qteOn ~= nil then qte.on = win.Flags.qteOn; if qte.on then qteStart() else qteStop() end end
-        if type(win.Flags.qteSpeed)=="number" then qte.speed = win.Flags.qteSpeed end
-        if win.Flags.batsAimOn ~= nil then batsAim.on=win.Flags.batsAimOn end
-        if type(win.Flags.batsPrediction)=="number" then batsAim.prediction=win.Flags.batsPrediction end
-        if type(win.Flags.batsDepthOffset)=="number" then batsAim.depthOffset=win.Flags.batsDepthOffset end
-        if type(win.Flags.batsMaxDist)=="number" then batsAim.maxDist=win.Flags.batsMaxDist end
-        if win.Flags.espEnabled ~= nil then esp.enabled=win.Flags.espEnabled; if esp.enabled then espStart() else espStop() end end
-        if win.Flags.espKillers ~= nil then esp.showKillers=win.Flags.espKillers end
-        if win.Flags.espSurvivors ~= nil then esp.showSurvivors=win.Flags.espSurvivors end
-        if win.Flags.espGenerators ~= nil then esp.showGenerators=win.Flags.espGenerators end
-        if win.Flags.espItems ~= nil then esp.showItems=win.Flags.espItems end
-        if win.Flags.espStructures ~= nil then esp.showStructures=win.Flags.espStructures end
-        if win.Flags.espPizza ~= nil then mset.pizza=win.Flags.espPizza end
-        if win.Flags.espZombie ~= nil then mset.zombie=win.Flags.espZombie end
-        if win.Flags.espPuddle ~= nil then mset.puddle=win.Flags.espPuddle end
-        if type(win.Flags.espMaxDistance)=="number" then esp.maxDistance=win.Flags.espMaxDistance end
-        if type(win.Flags.espTransparency)=="number" then esp.transparency=win.Flags.espTransparency end
-        if type(win.Flags.espScanRate)=="number" then esp.scanRate=win.Flags.espScanRate end
-        if type(win.Flags.espMinionTrans)=="number" then mset.transparency=win.Flags.espMinionTrans; updateTransparency() end
-        if win.Flags.musicOn ~= nil then music.on=win.Flags.musicOn; if music.on then if music.thread then task.cancel(music.thread) end; music.thread=task.spawn(musicMonitor) else if music.thread then task.cancel(music.thread); music.thread=nil end; musicReset() end end
-        if win.Flags.musicSel ~= nil then music.selected=win.Flags.musicSel end
+
+        if shared.aim then
+            local aim = shared.aim
+            if F.aimOn ~= nil then aim.on=F.aimOn end
+            if type(F.aimCooldown)=="number" then aim.cooldown=F.aimCooldown end
+            if type(F.aimLockTime)=="number" then aim.lockTime=F.aimLockTime end
+            if type(F.aimMaxDist)=="number" then aim.maxDist=F.aimMaxDist end
+            if type(F.aimSmooth)=="number" then aim.smooth=F.aimSmooth end
+            if not aim.on and shared.aimUnlock then shared.aimUnlock() end
+        end
+
+        if shared.abs then
+            local abs = shared.abs
+            if F.absOn ~= nil then
+                abs.on = F.absOn
+                if abs.on and shared.absStart then shared.absStart()
+                elseif shared.absStop then shared.absStop() end
+            end
+            if type(F.absRange)=="number" then abs.range=F.absRange end
+            if type(F.absDur)=="number" then abs.duration=F.absDur end
+        end
+
+        if F.sixerStrafeOn ~= nil and shared.setSixerStrafe then shared.setSixerStrafe(F.sixerStrafeOn) end
+        if F.coolkidWSOOn ~= nil and shared.setCoolkidWSO then shared.setCoolkidWSO(F.coolkidWSOOn) end
+        if F.noliVoidRushOn ~= nil and shared.setNoliVoid then shared.setNoliVoid(F.noliVoidRushOn) end
+
+        if shared.qte then
+            local qte = shared.qte
+            if F.qteOn ~= nil then
+                qte.on = F.qteOn
+                if qte.on and shared.qteStart then shared.qteStart()
+                elseif shared.qteStop then shared.qteStop() end
+            end
+            if type(F.qteSpeed)=="number" then qte.speed = F.qteSpeed end
+        end
+
+        if shared.batsAim then
+            local batsAim = shared.batsAim
+            if F.batsAimOn ~= nil then batsAim.on=F.batsAimOn end
+            if type(F.batsPrediction)=="number" then batsAim.prediction=F.batsPrediction end
+            if type(F.batsDepthOffset)=="number" then batsAim.depthOffset=F.batsDepthOffset end
+            if type(F.batsMaxDist)=="number" then batsAim.maxDist=F.batsMaxDist end
+        end
+
+        do
+            local E = shared.esp
+            local MO = shared.mobOpts
+            if E then
+                if F.espEnabled ~= nil then
+                    E.enabled = F.espEnabled
+                    if E.enabled and shared.startESP then shared.startESP() elseif shared.stopESP then shared.stopESP() end
+                end
+                if F.espKillers ~= nil then E.showKillers = F.espKillers end
+                if F.espSurvivors ~= nil then E.showSurvivors = F.espSurvivors end
+                if F.espGenerators ~= nil then E.showGenerators = F.espGenerators end
+                if F.espItems ~= nil then E.showItems = F.espItems end
+                if F.espStructures ~= nil then E.showStructures = F.espStructures end
+                if type(F.espMaxDistance)=="number" then E.maxDistance = F.espMaxDistance end
+                if type(F.espTransparency)=="number" then E.transparency = F.espTransparency end
+                if type(F.espScanRate)=="number" then E.scanRate = F.espScanRate end
+            end
+            if MO then
+                if F.espPizza ~= nil then
+                    MO.pizza = F.espPizza
+                    if MO.pizza and shared.findPizza then pcall(shared.findPizza) elseif shared.clearMob then pcall(shared.clearMob, "pizza") end
+                end
+                if F.espZombie ~= nil then
+                    MO.zombie = F.espZombie
+                    if MO.zombie and shared.findZombies then pcall(shared.findZombies) elseif shared.clearMob then pcall(shared.clearMob, "zombie") end
+                end
+                if F.espPuddle ~= nil then
+                    MO.puddle = F.espPuddle
+                    if MO.puddle and shared.findPuddles then pcall(shared.findPuddles) elseif shared.clearMob then pcall(shared.clearMob, "puddle") end
+                end
+                if type(F.espMinionTrans)=="number" then
+                    MO.alpha = F.espMinionTrans
+                    if shared.syncMobAlpha then pcall(shared.syncMobAlpha) end
+                end
+            end
+        end
+
+        do
+            local M = shared.music
+            if M then
+                if F.musicSel ~= nil then M.selected = F.musicSel end
+                if F.musicOn ~= nil then
+                    M.on = F.musicOn
+                    if M.on then
+                        if shared.musicFetchAsync then pcall(shared.musicFetchAsync, M.selected) end
+                        if M.thread then task.cancel(M.thread) end
+                        if shared.musicMonitor then M.thread = task.spawn(shared.musicMonitor) end
+                    else
+                        if M.thread then task.cancel(M.thread); M.thread = nil end
+                        if shared.musicReset then pcall(shared.musicReset) end
+                    end
+                end
+            end
+        end
+
+        -- Auto Block flags
+        if _G.__VB then
+            local VB = _G.__VB
+            if F.abOn ~= nil then
+                VB.autoBlockOn = F.abOn
+                if type(SetAutoBlock)=="function" then pcall(SetAutoBlock, F.abOn) end
+            end
+            if F.VB_VerifyFacing ~= nil then VB.verifyFacing = F.VB_VerifyFacing end
+            if type(F.VB_DetectRange)=="number" then VB.detectionRange = F.VB_DetectRange end
+            if type(F.VB_VisionRange)=="number" then VB.visionRange = F.VB_VisionRange end
+            if type(F.VB_VisionAngle)=="number" then VB.visionAngle = F.VB_VisionAngle end
+            if type(F.VB_BlockDelay)=="number" then VB.blockDelay = F.VB_BlockDelay end
+            if type(F.VB_BlockCooldown)=="number" then VB.blockCooldown = F.VB_BlockCooldown end
+            if F.VB_NoHDTCooldown ~= nil then VB.noHDTCooldown = F.VB_NoHDTCooldown end
+            if F.VB_HDT ~= nil then VB.hdtEnabled = F.VB_HDT end
+            if F.VB_HDTMode ~= nil then VB.hdtMode = type(F.VB_HDTMode)=="table" and F.VB_HDTMode[1] or F.VB_HDTMode end
+            if F.VB_HDTFace ~= nil then VB.hdtFaceKiller = F.VB_HDTFace end
+            if F.VB_HDTVisual ~= nil then VB.hdtVisual = F.VB_HDTVisual end
+            if type(F.VB_HDTDuration)=="number" then VB.hdtDuration = F.VB_HDTDuration end
+            if type(F.VB_HDTRadius)=="number" then VB.hdtTriggerRadius = F.VB_HDTRadius end
+            if F.VB_Better ~= nil then VB.betterEnabled = F.VB_Better end
+            if F.VB_Line ~= nil then VB.lineEnabled = F.VB_Line end
+            if F.VB_Cinematic ~= nil then VB.cinematicEnabled = F.VB_Cinematic end
+        end
         
         print("[v1prware] All features restored from config!")
     end)
