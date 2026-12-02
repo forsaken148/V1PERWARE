@@ -2,6 +2,850 @@
 print("v1prware loading...")
 
 -- ============================================================
+-- SOURCE: Legit Stamina HUD (show_legit_stamina)
+-- ============================================================
+pcall(function()
+
+if type(rawget(_G, "__LEGIT_STAMINA_UNLOAD")) == "function" then
+	pcall(_G.__LEGIT_STAMINA_UNLOAD)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+local SURVIVOR_DEFAULT = {
+	MaxStamina = 100,
+	StaminaLoss = 10,
+	StaminaGain = 20,
+	PenaltyTime = 2,
+}
+
+local KILLER_DEFAULT = {
+	MaxStamina = 110,
+	StaminaLoss = 9.5,
+	StaminaGain = 21,
+	PenaltyTime = 2,
+}
+
+local GOLEM_STATS = {
+	MaxStamina = 50,
+	StaminaLoss = 10,
+	StaminaGain = 20,
+	PenaltyTime = 2,
+}
+
+local SPECIAL_KILLER_STAMINA = {
+	["!Brimstone"] = { MaxStamina = 115, StaminaLoss = 1, StaminaGain = 10, PenaltyTime = 2 },
+	["Brimstone"] = { MaxStamina = 115, StaminaLoss = 1, StaminaGain = 10, PenaltyTime = 2 },
+	["!Slasher_FRIDAY"] = { MaxStamina = 1000, StaminaLoss = 9.5, StaminaGain = 21, PenaltyTime = 2 },
+	["Slasher_FRIDAY"] = { MaxStamina = 1000, StaminaLoss = 9.5, StaminaGain = 21, PenaltyTime = 2 },
+	["!SukunaKiller"] = { MaxStamina = 600, StaminaLoss = 10, StaminaGain = 60, PenaltyTime = 2 },
+	["SukunaKiller"] = { MaxStamina = 600, StaminaLoss = 10, StaminaGain = 60, PenaltyTime = 2 },
+	["!Horse"] = { MaxStamina = 400, StaminaLoss = 9.5, StaminaGain = 21, PenaltyTime = 2 },
+	["Horse"] = { MaxStamina = 400, StaminaLoss = 9.5, StaminaGain = 21, PenaltyTime = 2 },
+	["!JohnDoe_MARCH"] = { MaxStamina = 115.32, StaminaLoss = 9.5, StaminaGain = 21, PenaltyTime = 2 },
+	["JohnDoe_MARCH"] = { MaxStamina = 115.32, StaminaLoss = 9.5, StaminaGain = 21, PenaltyTime = 2 },
+}
+
+local KILLER_DRAIN_RADIUS = 100
+
+local cachedSprintMod = nil
+local lastSprintModTry = 0
+
+local function getSprintMod()
+	if cachedSprintMod then
+		return cachedSprintMod
+	end
+
+	local now = os.clock()
+	if now - lastSprintModTry < 1.5 then
+		return nil
+	end
+
+	lastSprintModTry = now
+
+	local ok, mod = pcall(function()
+		return require(ReplicatedStorage.Systems.Character.Game.Sprinting)
+	end)
+
+	if ok and type(mod) == "table" then
+		cachedSprintMod = mod
+		return mod
+	end
+
+	return nil
+end
+
+local configCache = {}
+
+local function getKillerConfig(rawName, cleanName)
+	local key = rawName .. "|" .. cleanName
+
+	if configCache[key] ~= nil then
+		return configCache[key] ~= false and configCache[key] or nil
+	end
+
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	local killers = assets and assets:FindFirstChild("Killers")
+	local folder = killers and (killers:FindFirstChild(cleanName) or killers:FindFirstChild(rawName))
+	local cfgMod = folder and folder:FindFirstChild("Config")
+
+	if cfgMod and cfgMod:IsA("ModuleScript") then
+		local ok, cfg = pcall(require, cfgMod)
+
+		if ok and type(cfg) == "table" then
+			configCache[key] = cfg
+			return cfg
+		end
+	end
+
+	configCache[key] = false
+	return nil
+end
+
+local function isAzureGolem(char)
+	if not char then
+		return false
+	end
+
+	return char:GetAttribute("FootstepOverride") == "GolemFootsteps"
+end
+
+local function getLegitStats(char)
+	if isAzureGolem(char) then
+		return GOLEM_STATS
+	end
+
+	local parentName = char.Parent and char.Parent.Name or ""
+
+	if parentName ~= "Killers" then
+		return SURVIVOR_DEFAULT
+	end
+
+	local rawName = tostring(char:GetAttribute("CharacterName") or char:GetAttribute("ActorDisplayName") or char.Name)
+	local cleanName = rawName:gsub("^[!#]", "")
+
+	local spec = SPECIAL_KILLER_STAMINA[rawName]
+		or SPECIAL_KILLER_STAMINA[char.Name]
+		or SPECIAL_KILLER_STAMINA[cleanName]
+
+	if spec then
+		return spec
+	end
+
+	local cfg = getKillerConfig(rawName, cleanName)
+
+	if cfg then
+		if cfg.MaxStamina == 50 then
+			return GOLEM_STATS
+		end
+
+		return {
+			MaxStamina = tonumber(cfg.MaxStamina) or KILLER_DEFAULT.MaxStamina,
+			StaminaLoss = tonumber(cfg.StaminaLoss) or KILLER_DEFAULT.StaminaLoss,
+			StaminaGain = tonumber(cfg.StaminaGain) or KILLER_DEFAULT.StaminaGain,
+			PenaltyTime = 2,
+		}
+	end
+
+	return KILLER_DEFAULT
+end
+
+local function hasSurvivorNearby(myPos)
+	local pf = workspace:FindFirstChild("Players")
+	local sf = pf and pf:FindFirstChild("Survivors")
+
+	if not sf then
+		return false
+	end
+
+	for _, surv in ipairs(sf:GetChildren()) do
+		if surv:IsA("Model") and surv ~= LocalPlayer.Character then
+			local hrp = surv:FindFirstChild("HumanoidRootPart") or surv.PrimaryPart
+			local hum = surv:FindFirstChildOfClass("Humanoid")
+
+			if hrp and (not hum or hum.Health > 0) then
+				if (hrp.Position - myPos).Magnitude <= KILLER_DRAIN_RADIUS then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local function isVeeronicaSkating(char, hrp)
+	if not char then
+		return false
+	end
+
+	if char.Name ~= "Veeronica" and char:GetAttribute("CharacterName") ~= "Veeronica" then
+		return false
+	end
+
+	if hrp and hrp:FindFirstChild("SkatePointer") then
+		return true
+	end
+
+	local board = char:FindFirstChild("Skateboard")
+
+	if board and board:IsA("BasePart") and board.Transparency < 0.9 then
+		return true
+	end
+
+	return false
+end
+
+local function getGuiParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+
+		if ok and hui then
+			return hui
+		end
+	end
+
+	local okCore, cg = pcall(function()
+		return CoreGui
+	end)
+
+	if okCore and cg then
+		return cg
+	end
+
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local ls_gui = Instance.new("ScreenGui")
+ls_gui.Name = "LegitStaminaHUD"
+ls_gui.ResetOnSpawn = false
+ls_gui.IgnoreGuiInset = true
+ls_gui.DisplayOrder = 520
+ls_gui.Parent = getGuiParent()
+
+local ls_lbl = Instance.new("TextLabel")
+ls_lbl.Name = "StaminaText"
+ls_lbl.Size = UDim2.new(0, 110, 0, 32)
+ls_lbl.AnchorPoint = Vector2.new(0.5, 0.5)
+ls_lbl.Position = UDim2.new(0.5, 0, 0.58, 0)
+ls_lbl.BackgroundTransparency = 0.45
+ls_lbl.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+ls_lbl.BorderSizePixel = 0
+ls_lbl.TextColor3 = Color3.fromRGB(90, 255, 130)
+ls_lbl.TextSize = 18
+ls_lbl.Font = Enum.Font.GothamBold
+ls_lbl.Text = "100/100"
+ls_lbl.Active = false
+ls_lbl.Visible = false
+ls_lbl.Parent = ls_gui
+
+local ls_corner = Instance.new("UICorner")
+ls_corner.CornerRadius = UDim.new(0, 6)
+ls_corner.Parent = ls_lbl
+
+local ls_conns = {}
+
+local COLOR_HIGH = Color3.fromRGB(90, 255, 130)
+local COLOR_MID  = Color3.fromRGB(255, 210, 80)
+local COLOR_LOW  = Color3.fromRGB(255, 80, 80)
+
+local ls_sim = {
+	char = nil,
+	parentName = nil,
+	isGolem = false,
+	stats = SURVIVOR_DEFAULT,
+	stamina = 100,
+	penalty = false,
+	recoveryTimer = 0,
+	wasSprinting = false,
+	nearSurv = true,
+	lastNearCheck = 0,
+	lastDisplayV = -1,
+	lastDisplayMax = -1,
+	lastPenalty = false,
+}
+
+local function resetSim(char)
+	local stats = getLegitStats(char)
+
+	ls_sim.char = char
+	ls_sim.parentName = char and char.Parent and char.Parent.Name or nil
+	ls_sim.isGolem = isAzureGolem(char)
+	ls_sim.stats = stats
+	ls_sim.stamina = stats.MaxStamina
+	ls_sim.penalty = false
+	ls_sim.recoveryTimer = 0
+	ls_sim.wasSprinting = false
+	ls_sim.lastDisplayV = -1
+	ls_sim.lastDisplayMax = -1
+	ls_sim.lastPenalty = false
+end
+
+ls_conns[#ls_conns + 1] = RunService.Heartbeat:Connect(function(dt)
+	dt = math.clamp(dt or 0.016, 0.001, 0.25)
+
+	local char = LocalPlayer.Character
+	local parentName = char and char.Parent and char.Parent.Name or ""
+	local inMatch = parentName == "Survivors" or parentName == "Killers"
+
+	if not (char and inMatch) then
+		if ls_lbl.Visible then
+			ls_lbl.Visible = false
+		end
+
+		ls_sim.char = nil
+		return
+	end
+
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local hrp = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+
+	if not (hum and hrp and hum.Health > 0) then
+		if ls_lbl.Visible then
+			ls_lbl.Visible = false
+		end
+
+		ls_sim.char = nil
+		return
+	end
+
+	local golemNow = isAzureGolem(char)
+
+	if ls_sim.char ~= char or ls_sim.parentName ~= parentName or ls_sim.isGolem ~= golemNow then
+		resetSim(char)
+	end
+
+	local stats = ls_sim.stats
+	local maxStam = stats.MaxStamina
+	local lossRate = stats.StaminaLoss
+	local gainRate = stats.StaminaGain
+	local penaltyTime = stats.PenaltyTime or 2
+
+	local vel = hrp.AssemblyLinearVelocity
+	local flatSpeed = math.sqrt(vel.X * vel.X + vel.Z * vel.Z)
+	local moving = not hrp.Anchored and (flatSpeed > 0.5 or hum.MoveDirection.Magnitude > 0.1)
+
+	local mod = getSprintMod()
+	local isSkating = isVeeronicaSkating(char, hrp)
+	local sprintingFlag = false
+
+	if mod and mod.DefaultsSet then
+		sprintingFlag = mod.IsSprinting == true
+	else
+		local sm = char:FindFirstChild("SpeedMultipliers")
+		local spVal = sm and sm:FindFirstChild("Sprinting")
+
+		sprintingFlag = (spVal and spVal:IsA("NumberValue") and spVal.Value > 1.03)
+			or (flatSpeed >= (parentName == "Killers" and 20.5 or 19.0))
+	end
+
+	local sm = char:FindFirstChild("SpeedMultipliers")
+
+	local inAbilityDash = char:GetAttribute("VoidRushState") == "Dashing"
+		or (sm ~= nil and (sm:FindFirstChild("VoidRushDash") ~= nil or sm:FindFirstChild("Guest1337Charge") ~= nil))
+
+	local isSprintingNow = (isSkating and moving) or (sprintingFlag and moving and not inAbilityDash)
+
+	if parentName == "Killers" and isSprintingNow then
+		local now = os.clock()
+
+		if now - ls_sim.lastNearCheck >= 0.12 then
+			ls_sim.lastNearCheck = now
+			ls_sim.nearSurv = hasSurvivorNearby(hrp.Position)
+		end
+
+		if not ls_sim.nearSurv then
+			isSprintingNow = false
+		end
+	end
+
+	if isSprintingNow and not ls_sim.penalty then
+		local effectiveLoss = isSkating and 13.5 or lossRate
+
+		ls_sim.recoveryTimer = math.clamp(ls_sim.recoveryTimer + dt * 0.05, 0.2, 3.0)
+		ls_sim.stamina = math.clamp(ls_sim.stamina - effectiveLoss * dt, 0, maxStam)
+
+		if ls_sim.stamina <= 0 then
+			ls_sim.stamina = 0
+			ls_sim.penalty = true
+			ls_sim.recoveryTimer = penaltyTime
+		end
+
+		ls_sim.wasSprinting = true
+	else
+		if ls_sim.wasSprinting and not ls_sim.penalty then
+			ls_sim.recoveryTimer = math.max(ls_sim.recoveryTimer, 0.11)
+		end
+
+		ls_sim.wasSprinting = false
+
+		ls_sim.recoveryTimer = math.max(0, ls_sim.recoveryTimer - dt)
+
+		if ls_sim.penalty then
+			if ls_sim.recoveryTimer <= 0 then
+				ls_sim.penalty = false
+			end
+		elseif ls_sim.recoveryTimer <= 0 and not isSkating then
+			ls_sim.stamina = math.clamp(ls_sim.stamina + gainRate * dt, 0, maxStam)
+		end
+	end
+
+	local curInt = math.floor(ls_sim.stamina + 0.5)
+	local maxInt = math.floor(maxStam + 0.5)
+
+	if curInt ~= ls_sim.lastDisplayV or maxInt ~= ls_sim.lastDisplayMax or ls_sim.penalty ~= ls_sim.lastPenalty then
+		ls_sim.lastDisplayV = curInt
+		ls_sim.lastDisplayMax = maxInt
+		ls_sim.lastPenalty = ls_sim.penalty
+
+		local ratio = math.clamp(ls_sim.stamina / math.max(1, maxStam), 0, 1)
+		local col = (ratio > 0.6 and COLOR_HIGH) or (ratio > 0.25 and COLOR_MID) or COLOR_LOW
+
+		ls_lbl.Text = string.format("%d/%d", curInt, maxInt)
+
+		if ls_lbl.TextColor3 ~= col then
+			ls_lbl.TextColor3 = col
+		end
+	end
+
+	if not ls_lbl.Visible then
+		ls_lbl.Visible = true
+	end
+end)
+
+rawset(_G, "__LEGIT_STAMINA_UNLOAD", function()
+	for i = #ls_conns, 1, -1 do
+		local c = ls_conns[i]
+		ls_conns[i] = nil
+
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+
+	if ls_gui then
+		pcall(function()
+			ls_gui:Destroy()
+		end)
+	end
+
+	rawset(_G, "__LEGIT_STAMINA_UNLOAD", nil)
+end)
+
+end) -- end legit stamina pcall
+
+-- ============================================================
+-- SOURCE: Sk8 Anywhere (sk8_anywhere_kinda_blantant)
+-- ============================================================
+pcall(function()
+
+local sk8_env = (getgenv and getgenv()) or _G
+if sk8_env.__VeeSk8AnywhereCleanup then pcall(sk8_env.__VeeSk8AnywhereCleanup) end
+
+sk8_env.Sk8Anywhere = true
+sk8_env.Sk8Offset = -3.0
+sk8_env.Sk8TpHoldTime = 0.06
+sk8_env.Sk8GreenTimeout = 2.5
+sk8_env.Sk8ConfirmTimeout = 0.35
+sk8_env.Sk8RetryInterval = 0.04
+sk8_env.Sk8Cooldown = 4.0
+sk8_env.Sk8DesyncVisual = true
+sk8_env.Sk8ForceGreenZoneVisual = true
+sk8_env.Sk8Desync = true
+sk8_env.Sk8ObserverMode = "skip" -- "off" | "wait" | "skip"
+sk8_env.Sk8ObserverRadius = 80
+sk8_env.Sk8ObserverWait = 0.4
+
+local sk8_Players = game:GetService("Players")
+local sk8_RS = game:GetService("ReplicatedStorage")
+local sk8_CollectionService = game:GetService("CollectionService")
+local sk8_RunService = game:GetService("RunService")
+local sk8_UserInputService = game:GetService("UserInputService")
+local sk8_CoreGui = game:GetService("CoreGui")
+local sk8_Stats = game:GetService("Stats")
+
+local sk8_LocalPlayer = sk8_Players.LocalPlayer
+local sk8_SPRAY_TAG = sk8_LocalPlayer.Name .. "VeeGraffiti"
+local sk8_VEE_ATTRS = { "Character", "Survivor", "EquippedSurvivor", "CharacterName", "Class" }
+local sk8_VEE_ABILS = { sk8 = true, vandalism = true, broadcast = true, activatebattery = true }
+local sk8_BG_ON, sk8_BG_OFF = Color3.fromRGB(32, 110, 68), Color3.fromRGB(28, 30, 36)
+local sk8_ST_ON, sk8_ST_OFF = Color3.fromRGB(70, 225, 125), Color3.fromRGB(75, 80, 95)
+
+local sk8_conns = {}
+local sk8_isActiveVee, sk8_isRunning, sk8_wasSkating = false, false, false
+local sk8_lastRoleCheck, sk8_cooldownUntil = 0, 0
+local sk8_netModule, sk8_fallbackRemote, sk8_utilModule, sk8_actorsModule
+local sk8_hookedBtn, sk8_lastHookedBtn
+
+pcall(function()
+	local mods = sk8_RS:WaitForChild("Modules", 5)
+	local net = mods:WaitForChild("Network", 5)
+	sk8_fallbackRemote = net:FindFirstChild("RemoteEvent")
+	local mod = net:FindFirstChild("Network")
+	if mod then
+		sk8_netModule = require(mod)
+		if not sk8_fallbackRemote and type(sk8_netModule) == "table" and typeof(sk8_netModule.RemoteEvent) == "Instance" then
+			sk8_fallbackRemote = sk8_netModule.RemoteEvent
+		end
+	end
+	local u = mods:FindFirstChild("Utilities") and mods.Utilities:FindFirstChild("Util")
+	if u then sk8_utilModule = require(u) end
+	local a = mods:FindFirstChild("Gameplay") and mods.Gameplay:FindFirstChild("Actors")
+	if a then sk8_actorsModule = require(a) end
+end)
+
+local function sk8_getPing()
+	local ok, val = pcall(function() return sk8_Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+	if ok and type(val) == "number" then return val / 1000 end
+	local ok2, val2 = pcall(function() return sk8_LocalPlayer:GetNetworkPing() end)
+	return (ok2 and type(val2) == "number") and val2 or 0.1
+end
+
+local function sk8_createExcludeParams()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	params.IgnoreWater = true
+	params.FilterDescendantsInstances = { sk8_LocalPlayer.Character, workspace:FindFirstChild("Players") }
+	return params
+end
+
+local function sk8_hasObserver(points)
+	local radius = sk8_env.Sk8ObserverRadius or 80
+	local rayParams = sk8_createExcludeParams()
+	for _, player in ipairs(sk8_Players:GetPlayers()) do
+		if player ~= sk8_LocalPlayer then
+			local char = player.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if root and hum and hum.Health > 0 then
+				for _, pt in ipairs(points) do
+					local offset = pt - root.Position
+					if offset.Magnitude <= radius and not workspace:Raycast(root.Position, offset, rayParams) then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function sk8_getLocalActor()
+	if sk8_utilModule and type(sk8_utilModule.GetActor) == "function" then
+		local ok, act = pcall(sk8_utilModule.GetActor, sk8_utilModule, sk8_LocalPlayer)
+		if ok and type(act) == "table" then return act end
+	end
+	return sk8_actorsModule and type(sk8_actorsModule.CurrentActors) == "table" and sk8_actorsModule.CurrentActors[sk8_LocalPlayer] or nil
+end
+
+local function sk8_isVeeronicaSurvivor()
+	local char = sk8_LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (char and hum and hum.Health > 0 and char:FindFirstChild("HumanoidRootPart")) then return false end
+
+	local pf = workspace:FindFirstChild("Players")
+	local sf, kf = pf and pf:FindFirstChild("Survivors"), pf and pf:FindFirstChild("Killers")
+	if kf and char:IsDescendantOf(kf) then return false end
+
+	local isSurv = (sf and char:IsDescendantOf(sf)) or (not sf and (
+		(sk8_LocalPlayer.Team and sk8_LocalPlayer.Team.Name:lower():find("survivor") ~= nil)
+		or tostring(sk8_LocalPlayer:GetAttribute("Role") or char:GetAttribute("Role") or ""):lower() == "survivor"
+	))
+	if not isSurv then return false end
+
+	if hum:GetAttribute("Clanker") == true or char.Name:lower():find("veeronica") then return true end
+	for _, k in ipairs(sk8_VEE_ATTRS) do
+		local a1, a2 = char:GetAttribute(k), sk8_LocalPlayer:GetAttribute(k)
+		if (type(a1) == "string" and a1:lower():find("veeronica")) or (type(a2) == "string" and a2:lower():find("veeronica")) then
+			return true
+		end
+	end
+
+	local pd = sk8_LocalPlayer:FindFirstChild("PlayerData")
+	local sv = pd and pd:FindFirstChild("Equipped") and pd.Equipped:FindFirstChild("Survivor")
+	if sv and sv:IsA("StringValue") and sv.Value:lower():find("veeronica") then return true end
+
+	local pg = sk8_LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local ac = pg and pg:FindFirstChild("MainUI") and pg.MainUI:FindFirstChild("AbilityContainer")
+	if ac then
+		for _, c in ipairs(ac:GetChildren()) do
+			if sk8_VEE_ABILS[c.Name:lower()] then return true end
+		end
+	end
+	return false
+end
+
+local function sk8_getSk8Button()
+	local pg = sk8_LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local ui = pg and pg:FindFirstChild("MainUI")
+	local ac = ui and ui:FindFirstChild("AbilityContainer")
+	return ac and ac:FindFirstChild("Sk8")
+end
+
+local function sk8_isServerInZone(actor)
+	return actor and type(actor.State) == "table" and (actor.State.ClosestSpray ~= nil or actor.State.InZone == true) or false
+end
+
+local function sk8_isAlreadySkating(char, hrp, actor)
+	if actor and type(actor.State) == "table" and actor.State.isSkating == true then return true end
+	return hrp:FindFirstChild("S8VFX") ~= nil or hrp:FindFirstChild("SkatePointer") ~= nil or char:GetAttribute("NoFallSlow") == true
+end
+
+local function sk8_getClosestGraffiti(origin)
+	local bestCF, bestDist = nil, math.huge
+	local function checkInst(inst)
+		local cf = inst:IsA("BasePart") and inst.CFrame
+			or (inst:IsA("Model") and inst:GetPivot())
+			or (inst:FindFirstChildWhichIsA("BasePart", true) and inst:FindFirstChildWhichIsA("BasePart", true).CFrame)
+		if cf then
+			local d = (cf.Position - origin).Magnitude
+			if d < bestDist then bestDist, bestCF = d, cf end
+		end
+	end
+
+	for _, inst in ipairs(sk8_CollectionService:GetTagged(sk8_SPRAY_TAG)) do
+		if inst and inst.Parent then checkInst(inst) end
+	end
+	if not bestCF then
+		local mapIngame = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Ingame")
+		if mapIngame then
+			for _, inst in ipairs(mapIngame:GetDescendants()) do
+				if inst.Name:find("VeeGraffiti") or inst.Name:find(sk8_SPRAY_TAG) then checkInst(inst) end
+			end
+		end
+	end
+	return bestCF
+end
+
+local function sk8_getTargetCFrame(sprayCF, origCF, hrp, hum)
+	local basePos = sprayCF.Position
+	local flatLook = Vector3.new(sprayCF.LookVector.X, 0, sprayCF.LookVector.Z)
+	local fwdDir = flatLook.Magnitude > 0.01 and flatLook.Unit or Vector3.new(0, 0, -1)
+	local targetXZ = basePos + fwdDir * (sk8_env.Sk8Offset or -3.0)
+
+	local rayOrigin = Vector3.new(targetXZ.X, math.max(basePos.Y, origCF.Position.Y) + 6, targetXZ.Z)
+	local hit = workspace:Raycast(rayOrigin, Vector3.new(0, -24, 0), sk8_createExcludeParams())
+	local hip = (hum and hum.HipHeight > 0) and hum.HipHeight or 2.0
+	local clearance = math.max(hip, hrp.Size.Y * 0.5) + 0.25
+	local yPos = hit and (hit.Position.Y + clearance) or math.max(basePos.Y + clearance, origCF.Position.Y)
+
+	return CFrame.new(targetXZ.X, yPos, targetXZ.Z) * origCF.Rotation
+end
+
+local function sk8_fireSk8()
+	local btn = sk8_getSk8Button()
+	if btn and getconnections then
+		for _, sig in ipairs({ btn.MouseButton1Down, btn.MouseButton1Click, btn.Activated }) do
+			for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
+		end
+	end
+	if sk8_netModule and type(sk8_netModule.FireServerConnection) == "function" then
+		pcall(sk8_netModule.FireServerConnection, sk8_netModule, "UseActorAbility", "REMOTE_EVENT", "Sk8")
+	end
+	if sk8_fallbackRemote and sk8_fallbackRemote.Parent then
+		pcall(sk8_fallbackRemote.FireServer, sk8_fallbackRemote, "UseActorAbility", { buffer.fromstring("\003\003\000\000\000Sk8") })
+		pcall(sk8_fallbackRemote.FireServer, sk8_fallbackRemote, "UseActorAbility", { "Sk8" })
+	end
+end
+
+local function sk8_triggerSk8Anywhere()
+	if not (sk8_env.Sk8Anywhere and sk8_isActiveVee) or sk8_isRunning or os.clock() < sk8_cooldownUntil then return end
+
+	local char = sk8_LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0) then return end
+
+	local actor = sk8_getLocalActor()
+	if sk8_isAlreadySkating(char, hrp, actor) or sk8_isServerInZone(actor) then return end
+
+	local sprayCF = sk8_getClosestGraffiti(hrp.Position)
+	if not sprayCF then return end
+
+	sk8_isRunning = true
+	local origCF, origVel = hrp.CFrame, hrp.AssemblyLinearVelocity
+	local targetCF = sk8_getTargetCFrame(sprayCF, origCF, hrp, hum)
+	local blink = sk8_env.Sk8Desync
+
+	if blink and sk8_env.Sk8ObserverMode ~= "off" then
+		local points = { origCF.Position, targetCF.Position }
+		local waitStart = os.clock()
+		local watched = sk8_hasObserver(points)
+		while watched and os.clock() - waitStart < (sk8_env.Sk8ObserverWait or 0.4) do
+			sk8_RunService.Heartbeat:Wait()
+			if not (char.Parent and hrp.Parent) then break end
+			watched = sk8_hasObserver(points)
+		end
+		if watched and sk8_env.Sk8ObserverMode == "skip" then
+			task.delay(0.1, function() sk8_isRunning = false end)
+			return
+		end
+	end
+
+	if sk8_utilModule and type(sk8_utilModule.ToggleLockForAbilityIcon) == "function" then
+		pcall(sk8_utilModule.ToggleLockForAbilityIcon, sk8_utilModule, "Sk8", "NoCharges", false)
+	end
+
+	local desyncConn
+	if sk8_env.Sk8DesyncVisual then
+		desyncConn = sk8_RunService.RenderStepped:Connect(function()
+			if hrp and hrp.Parent then hrp.CFrame = origCF end
+		end)
+	end
+
+	local function alive() return char.Parent and hrp.Parent end
+	local function holdPos()
+		hrp.CFrame = targetCF
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		if blink then hrp.AssemblyAngularVelocity = Vector3.zero end
+	end
+
+	local t0 = os.clock()
+	while os.clock() - t0 < (sk8_env.Sk8TpHoldTime or 0.06) and alive() do
+		holdPos()
+		sk8_RunService.Heartbeat:Wait()
+	end
+
+	local greenTimeout = sk8_env.Sk8GreenTimeout or 2.5
+	if actor and greenTimeout > 0 then
+		local tGreen = os.clock()
+		while not sk8_isServerInZone(actor) and os.clock() - tGreen < greenTimeout do
+			if not alive() or sk8_isAlreadySkating(char, hrp, actor) then break end
+			holdPos()
+			sk8_RunService.Heartbeat:Wait()
+		end
+	end
+
+	local retryGap = blink and math.max(sk8_env.Sk8RetryInterval or 0.04, sk8_getPing() * 0.9) or (sk8_env.Sk8RetryInterval or 0.04)
+	local tConfirm, lastFire = os.clock(), 0
+	while alive() and not sk8_isAlreadySkating(char, hrp, actor) and os.clock() - tConfirm < (sk8_env.Sk8ConfirmTimeout or 0.35) do
+		holdPos()
+		if os.clock() - lastFire >= retryGap then
+			lastFire = os.clock()
+			sk8_fireSk8()
+		end
+		sk8_RunService.Heartbeat:Wait()
+	end
+
+	if desyncConn then desyncConn:Disconnect() end
+	if hrp and hrp.Parent then
+		hrp.CFrame = origCF
+		hrp.AssemblyLinearVelocity = origVel
+	end
+
+	task.delay(0.1, function() sk8_isRunning = false end)
+end
+
+-- UI
+local sk8_guiParent = (gethui and gethui()) or sk8_CoreGui
+local sk8_oldGui = sk8_guiParent:FindFirstChild("VeeSk8AnywhereUI")
+if sk8_oldGui then sk8_oldGui:Destroy() end
+
+local sk8_sg = Instance.new("ScreenGui")
+sk8_sg.Name, sk8_sg.ResetOnSpawn, sk8_sg.Enabled, sk8_sg.Parent = "VeeSk8AnywhereUI", false, false, sk8_guiParent
+
+local sk8_btn = Instance.new("TextButton")
+sk8_btn.Size, sk8_btn.Position = UDim2.fromOffset(146, 34), UDim2.new(0.5, -73, 0.20, 0)
+sk8_btn.BackgroundColor3, sk8_btn.TextColor3 = sk8_BG_ON, Color3.fromRGB(240, 240, 245)
+sk8_btn.Font, sk8_btn.TextSize, sk8_btn.Text = Enum.Font.GothamBold, 12, "Sk8 Anywhere: ON"
+sk8_btn.Active, sk8_btn.Draggable, sk8_btn.Parent = true, true, sk8_sg
+
+local sk8_corner = Instance.new("UICorner")
+sk8_corner.CornerRadius, sk8_corner.Parent = UDim.new(0, 8), sk8_btn
+
+local sk8_stroke = Instance.new("UIStroke")
+sk8_stroke.Color, sk8_stroke.Thickness, sk8_stroke.Parent = sk8_ST_ON, 1.5, sk8_btn
+
+sk8_conns[1] = sk8_btn.MouseButton1Click:Connect(function()
+	sk8_env.Sk8Anywhere = not sk8_env.Sk8Anywhere
+	sk8_btn.BackgroundColor3 = sk8_env.Sk8Anywhere and sk8_BG_ON or sk8_BG_OFF
+	sk8_stroke.Color = sk8_env.Sk8Anywhere and sk8_ST_ON or sk8_ST_OFF
+end)
+
+sk8_conns[2] = sk8_UserInputService.InputBegan:Connect(function(input, gp)
+	if gp or not (sk8_env.Sk8Anywhere and sk8_isActiveVee) then return end
+	local sk8Btn = sk8_getSk8Button()
+	local kb = sk8Btn and sk8Btn:FindFirstChild("KeybindName")
+	if kb and kb:IsA("TextLabel") and kb.Text ~= "" and input.KeyCode.Name:upper() == kb.Text:gsub("%s+", ""):upper() then
+		task.spawn(sk8_triggerSk8Anywhere)
+	end
+end)
+
+sk8_conns[3] = sk8_RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	if now - sk8_lastRoleCheck >= 0.25 then
+		sk8_lastRoleCheck = now
+		sk8_isActiveVee = sk8_isVeeronicaSurvivor()
+		sk8_sg.Enabled = sk8_isActiveVee
+		if sk8_isActiveVee then
+			local sk8Btn = sk8_getSk8Button()
+			if sk8Btn and sk8Btn ~= sk8_lastHookedBtn then
+				sk8_lastHookedBtn = sk8Btn
+				if sk8_hookedBtn and sk8_hookedBtn.Connected then sk8_hookedBtn:Disconnect() end
+				sk8_hookedBtn = sk8Btn.InputBegan:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+						task.spawn(sk8_triggerSk8Anywhere)
+					end
+				end)
+			end
+			if sk8_env.Sk8ForceGreenZoneVisual then
+				local actor = sk8_getLocalActor()
+				if actor and type(actor.SprayVisuals) == "table" then
+					for _, vis in pairs(actor.SprayVisuals) do
+						if type(vis) == "table" and type(vis.ToggleInRange) == "function" then
+							pcall(vis.ToggleInRange, vis, true)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if sk8_isActiveVee then
+		local char = sk8_LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local skating = hrp and sk8_isAlreadySkating(char, hrp, sk8_getLocalActor()) or false
+		if sk8_wasSkating and not skating then
+			sk8_cooldownUntil = now + (sk8_env.Sk8Cooldown or 4.0)
+		end
+		sk8_wasSkating = skating
+
+		local rem = sk8_cooldownUntil - now
+		if sk8_env.Sk8Anywhere and rem > 0 then
+			sk8_btn.Text = string.format("Sk8 CD: %.1fs", rem)
+		else
+			sk8_btn.Text = sk8_env.Sk8Anywhere and "Sk8 Anywhere: ON" or "Sk8 Anywhere: OFF"
+		end
+	else
+		sk8_wasSkating = false
+	end
+end)
+
+sk8_conns[4] = sk8_LocalPlayer.CharacterRemoving:Connect(function()
+	sk8_isActiveVee, sk8_isRunning, sk8_wasSkating, sk8_sg.Enabled, sk8_lastHookedBtn = false, false, false, false, nil
+	if sk8_hookedBtn and sk8_hookedBtn.Connected then sk8_hookedBtn:Disconnect() end
+	sk8_hookedBtn = nil
+end)
+
+sk8_env.__VeeSk8AnywhereCleanup = function()
+	sk8_isActiveVee, sk8_isRunning, sk8_wasSkating = false, false, false
+	if sk8_hookedBtn and sk8_hookedBtn.Connected then sk8_hookedBtn:Disconnect() end
+	for i = #sk8_conns, 1, -1 do
+		if sk8_conns[i] and sk8_conns[i].Connected then sk8_conns[i]:Disconnect() end
+		sk8_conns[i] = nil
+	end
+	if sk8_sg then sk8_sg:Destroy() end
+end
+
+end) -- end sk8 anywhere pcall
+
+-- ============================================================
 -- ERROR HANDLER - Flashes errors on screen
 -- ============================================================
 local function flashError(msg)
@@ -798,8 +1642,6 @@ secStamina:Slider({ Title = "Current Value", Flag = "stamCurrent", Step = 1, Val
         if stam.on and m and type(m.Stamina) == "number" then m.Stamina = math.min(v, stam.max) end
     end)
 end })
-secStamina:Toggle({ Title = "Infinite Stamina (Drain → Negative)", Type = "Checkbox", Flag = "stamNegative", Default = false,
-    Callback = function(on) pcall(stamNegSet, on) end })
 secStamina:Toggle({ Title = "Infinite Stamina", Type = "Checkbox", Flag = "stamNoLoss", Default = stam.noLoss,
     Callback = function(on)
         pcall(function()
@@ -5471,17 +6313,13 @@ local function IsPlayingAnimation(Id)
     end
     return false
 end
-local SprayPhase, SprayBase = 0, nil
+
 RunService.RenderStepped:Connect(function(dt)
     pcall(function()
         if FS.Sk8Control then if IsPlayingAnimation("117058860640843") then StartOverride() else StopOverride() end elseif ControlActive then StopOverride() end
-        if not FS.FastSpray or not IsPlayingAnimation("96618767275101") or not LocalRoot then SprayPhase = 0; SprayBase = nil; return end
-        if not SprayBase or math.abs(math.sin(SprayPhase)) < 0.05 then SprayBase = LocalRoot.CFrame end
-        SprayPhase += dt * (math.pi * (FS.SpraySpeed or 0.5))
-        LocalRoot.CFrame = SprayBase + SprayBase.LookVector * (-math.sin(SprayPhase) * 2)
     end)
 end)
-table.insert(CharacterCallbacks, function() if ShiftConnection then ShiftConnection:Disconnect(); ShiftConnection = nil end; ControlActive = false; SavedHumanoid = {}; SprayPhase = 0; SprayBase = nil end)
+table.insert(CharacterCallbacks, function() if ShiftConnection then ShiftConnection:Disconnect(); ShiftConnection = nil end; ControlActive = false; SavedHumanoid = {} end)
 
 -- background loop (same cadence as FlexSaken)
 task.spawn(function()
@@ -5535,11 +6373,323 @@ Sld(sFly, "FlightSpeed", "Flight Speed", 1, 100, 20, 1)
 local sJump = tabMove:Section({ Title = "Jumping", Opened = true })
 Tog(sJump, "EnableJumping", "Enable Jumping", false, ApplyJumping)
 
+-- ============================================================
+-- TWO TIME TAB  (ported from FlexSaken)
+-- ============================================================
+local tabTwoTime = win:Tab({ Title = "Two Time", Icon = "swords" })
+
+do
+    -- ── Auto Backstab (BS) ──────────────────────────────────────
+    local BS = {
+        Enabled         = false,
+        AutoStuds       = false,
+        DetectPing      = false,
+        MoreDirect      = false,
+        MoreDirectRN    = false,
+        MoreDirectEnd   = false,
+        DistCheck       = false,
+        DistCheckStuds  = 7,
+        StartDelay      = 0.05,
+        Duration        = 0.2,
+        BehindStuds     = 4,
+        AutoStandStuds  = 5.5,
+        AutoRunStuds    = 3.4,
+        DashstabEnabled = false,
+        DsStartDelay    = 0.1,
+        Running         = false,
+        Doitmate        = false,
+        Speed           = nil,
+        TargetAnimId    = "100725497418533",
+        DashstabAnimId  = "89448354637442",
+    }
+
+    local function BS_RefreshSpeed()
+        local char = LocalPlayer.Character
+        if not char then return end
+        local sm = char:FindFirstChild("SpeedMultipliers")
+        if sm then BS.Speed = sm:FindFirstChild("Sprinting") end
+    end
+    BS_RefreshSpeed()
+    LocalPlayer.CharacterAdded:Connect(function() task.wait(0.5); BS_RefreshSpeed() end)
+
+    local function BS_GetFirstKiller()
+        RefreshFolders()
+        local kf = KillersFolder or (workspace:FindFirstChild("Players") and workspace.Players:FindFirstChild("Killers"))
+        if not kf then return nil end
+        for _, inst in ipairs(kf:GetDescendants()) do
+            if inst:IsA("Model") then
+                local hum = inst:FindFirstChildOfClass("Humanoid")
+                local hrp = inst:FindFirstChild("HumanoidRootPart")
+                if hum and hrp and hum.Health > 0 then return inst end
+            end
+        end
+        return nil
+    end
+
+    local function BS_GetPing()
+        local ok, val = pcall(function() return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        if ok and val then return val end
+        local ok2, val2 = pcall(function() return LocalPlayer:GetNetworkPing() * 1000 end)
+        if ok2 and val2 then return val2 end
+        return 20
+    end
+
+    local function BS_CheckDist(h1, h2, range)
+        if not h1 or not h2 then return false end
+        return (h1.Position - h2.Position).Magnitude <= range
+    end
+
+    local function BS_RunPlaceSequence()
+        if not BS.Enabled or BS.Running then return end
+        BS.Running = true
+        local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+        task.wait(BS.StartDelay)
+        if not char or not char.Parent then BS.Running = false; return end
+        local place = Instance.new("Part")
+        place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 1
+        place.CanCollide = false; place.Anchored = true; place.Parent = char
+        local oldPP = char.PrimaryPart
+        local oldSpeed = BS.Speed and BS.Speed.Value or 16
+        if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
+        local st = os.clock()
+        while os.clock() - st < BS.Duration do
+            if not char.Parent or not place.Parent or not BS.Enabled then break end
+            if BS.Speed then BS.Speed.Value = 0 end
+            BS.Doitmate = true
+            RunService.PreRender:Wait()
+        end
+        if place and place.Parent then place:Destroy() end
+        if char and char.Parent then char.PrimaryPart = oldPP end
+        if BS.Speed then BS.Speed.Value = oldSpeed end
+        BS.Doitmate = false
+        if BS.MoreDirect then
+            BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectEnd = true
+            BS.MoreDirectRN = false; task.wait(0.01); BS.MoreDirectEnd = false
+        end
+        BS.Running = false
+    end
+
+    local function BS_RunDashstabSequence()
+        if not BS.DashstabEnabled or BS.Running then return end
+        BS.Running = true
+        local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+        task.wait(BS.DsStartDelay)
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not char or not char.Parent or not hrp then BS.Running = false; return end
+        local place = Instance.new("Part")
+        place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 1
+        place.CanCollide = false; place.Anchored = true; place.Parent = char
+        local oldPP = char.PrimaryPart
+        local oldSpeed = BS.Speed and BS.Speed.Value or 16
+        if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
+        local st = os.clock()
+        while os.clock() - st < BS.Duration do
+            if not char.Parent or not place.Parent or not BS.DashstabEnabled then break end
+            if BS.Speed then BS.Speed.Value = 0 end
+            BS.Doitmate = true
+            RunService.PreRender:Wait()
+        end
+        if BS.Speed then BS.Speed.Value = oldSpeed end
+        BS.Doitmate = false
+        if BS.MoreDirect then
+            BS.MoreDirectRN = true; task.wait(0.001); BS.MoreDirectEnd = true
+            BS.MoreDirectRN = false; task.wait(0.001); BS.MoreDirectEnd = false
+        end
+        if place and place.Parent then place:Destroy() end
+        if char and char.Parent then char.PrimaryPart = oldPP end
+        BS.Running = false
+    end
+
+    -- Position hook (hookfunction required)
+    pcall(function()
+        local NetMod = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Network"):WaitForChild("Network"))
+        local CharRep = require(ReplicatedStorage:WaitForChild("Systems"):WaitForChild("Player"):WaitForChild("Game"):WaitForChild("CharacterReplication"))
+        if typeof(hookfunction) == "function" then
+            local oldFire
+            oldFire = hookfunction(NetMod.FireServerConnection, function(self, connName, evType, ...)
+                local args = {...}
+                if connName == "UpdateCharacterPosition" then
+                    local char = LocalPlayer.Character
+                    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+                    local killer = BS_GetFirstKiller()
+                    if killer and hrp then
+                        local kHrp = killer:FindFirstChild("HumanoidRootPart")
+                        if kHrp then
+                            local tCF  = kHrp.CFrame * CFrame.new(0, 0, BS.BehindStuds)
+                            local tDir = hrp.CFrame * CFrame.new(0, -90000, 0)
+                            local tEnd = hrp.CFrame * CFrame.new(0, 0, 0)
+                            if BS.MoreDirectRN then
+                                args[1] = CharRep.Serialize(tDir, hrp.AssemblyLinearVelocity)
+                            elseif BS.MoreDirectEnd then
+                                args[1] = CharRep.Serialize(tEnd, hrp.AssemblyLinearVelocity)
+                            elseif BS.Doitmate then
+                                args[1] = CharRep.Serialize(tCF, hrp.AssemblyLinearVelocity)
+                            end
+                        end
+                    end
+                end
+                return oldFire(self, connName, evType, unpack(args))
+            end)
+        end
+    end)
+
+    -- Animation hook per character
+    local function BS_HookChar(character)
+        local hum = character:WaitForChild("Humanoid", 5)
+        if not hum then return end
+        local animator = hum:FindFirstChildOfClass("Animator") or hum:FindFirstChild("Animator")
+        if not animator then return end
+        animator.AnimationPlayed:Connect(function(track)
+            if not track or not track.Animation then return end
+            local killer = BS_GetFirstKiller()
+            if not killer then return end
+            local id = tostring(track.Animation.AnimationId or ""):gsub("%D", "")
+            if (id == BS.TargetAnimId or id == "106086955212611") and BS.Enabled then
+                if BS.DistCheck then
+                    local hrp  = character:FindFirstChild("HumanoidRootPart")
+                    local kHrp = killer:FindFirstChild("HumanoidRootPart")
+                    if not BS_CheckDist(hrp, kHrp, BS.DistCheckStuds) then return end
+                end
+                task.spawn(BS_RunPlaceSequence)
+            elseif (id == BS.DashstabAnimId or id == "107640065977686") and BS.DashstabEnabled then
+                if BS.DistCheck then
+                    local hrp  = character:FindFirstChild("HumanoidRootPart")
+                    local kHrp = killer:FindFirstChild("HumanoidRootPart")
+                    if not BS_CheckDist(hrp, kHrp, BS.DistCheckStuds) then return end
+                end
+                task.spawn(BS_RunDashstabSequence)
+            end
+        end)
+    end
+
+    if LocalPlayer.Character then task.spawn(BS_HookChar, LocalPlayer.Character) end
+    LocalPlayer.CharacterAdded:Connect(BS_HookChar)
+
+    -- Auto Studs heartbeat
+    local lastK, lastKPos, smoothSpd = nil, nil, 0
+    RunService.Heartbeat:Connect(function(dt)
+        if not BS.AutoStuds then lastK = nil; smoothSpd = 0; return end
+        local killer = BS_GetFirstKiller()
+        if killer then
+            local kHrp = killer:FindFirstChild("HumanoidRootPart")
+            if kHrp then
+                local curPos = kHrp.Position
+                local rawSpd = 0
+                if lastK == killer and lastKPos then
+                    local hd = Vector3.new(curPos.X,0,curPos.Z) - Vector3.new(lastKPos.X,0,lastKPos.Z)
+                    rawSpd = hd.Magnitude / math.max(dt, 1e-4)
+                end
+                lastK = killer; lastKPos = curPos
+                smoothSpd = smoothSpd + (rawSpd - smoothSpd) * math.min(dt*15, 1)
+                local fs   = math.clamp(smoothSpd, 0, 30)
+                local sRun = BS.AutoRunStuds
+                if BS.DetectPing then
+                    local ping = math.max(BS_GetPing(), 20)
+                    sRun = math.max(BS.AutoRunStuds - ((ping - 20) / 100) * 1.5, 1.0)
+                end
+                local slope = (BS.AutoStandStuds - sRun) / 26.0
+                BS.BehindStuds = BS.AutoStandStuds - (fs * slope)
+            else lastK = nil end
+        else lastK = nil; smoothSpd = 0 end
+    end)
+
+    -- ── Punch Aimbot ────────────────────────────────────────────
+    local PA_Anims = {}
+    for _, id in ipairs({"87259391926321","140703210927645","136007065400978","129843313690921",
+        "86709774283672","108807732150251","138040001965654","86096387000557",
+        "144729402831182","149382754027381","152406193748293","155783209463712"}) do
+        PA_Anims["rbxassetid://" .. id] = true
+    end
+
+    local PA_Conn
+    local function PA_StopAiming()
+        if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
+    end
+
+    local function PA_GetNearestKillerRoot()
+        if not LocalRoot then return nil end
+        local best, bestDist = nil, math.huge
+        if KillersFolder then
+            for _, k in ipairs(KillersFolder:GetChildren()) do
+                local root = k:FindFirstChild("HumanoidRootPart")
+                local hum  = k:FindFirstChildOfClass("Humanoid")
+                if root and hum and hum.Health > 0 then
+                    local mag = (LocalRoot.Position - root.Position).Magnitude
+                    if mag < bestDist then best = root; bestDist = mag end
+                end
+            end
+        end
+        if not best then
+            for _, plr in ipairs(game:GetService("Players"):GetPlayers()) do
+                if plr ~= LocalPlayer and plr.Character then
+                    local hum  = plr.Character:FindFirstChildOfClass("Humanoid")
+                    local root = plr.Character:FindFirstChild("HumanoidRootPart")
+                    if hum and root and hum.Health > 0 and hum.MaxHealth > 500 then
+                        local mag = (LocalRoot.Position - root.Position).Magnitude
+                        if mag < bestDist then best = root; bestDist = mag end
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local function PA_StartAiming()
+        PA_StopAiming()
+        PA_Conn = RunService.Heartbeat:Connect(function()
+            if not FS.PunchAimbot or not LocalRoot then return end
+            local target = PA_GetNearestKillerRoot(); if not target then return end
+            local dir = target.Position - LocalRoot.Position
+            dir = Vector3.new(dir.X, 0, dir.Z)
+            if dir.Magnitude < 0.01 then return end
+            LocalRoot.CFrame = CFrame.new(LocalRoot.Position, LocalRoot.Position + dir.Unit)
+            local cam = workspace.CurrentCamera
+            if cam then cam.CFrame = CFrame.new(cam.CFrame.Position, target.Position) end
+        end)
+    end
+
+    local PA_AnimConn
+    local function PA_HookAnimations()
+        if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
+        PA_StopAiming()
+        if not LocalHumanoid then return end
+        PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+            local anim = track.Animation; if not anim then return end
+            local rawId = anim.AnimationId
+            local normId = rawId:match("%d+") and ("rbxassetid://" .. rawId:match("%d+")) or rawId
+            if PA_Anims[normId] and FS.PunchAimbot then
+                PA_StartAiming()
+                track.Stopped:Connect(PA_StopAiming)
+            end
+        end)
+    end
+    table.insert(CharacterCallbacks, PA_HookAnimations)
+
+    -- ── UI ──────────────────────────────────────────────────────
+    local sBS = tabTwoTime:Section({ Title = "Auto Backstab", Opened = true })
+    Tog(sBS, "BS_Enabled", "Auto Backstab (Main)", false, function(v) BS.Enabled = v end)
+    Sld(sBS, "BS_StartDelay",  "Start Delay (s)",          0,    1,    0.05, 0.01, function(v) BS.StartDelay    = v end)
+    Sld(sBS, "BS_Duration",    "Duration (s)",             0.05, 1,    0.2,  0.01, function(v) BS.Duration      = v end)
+    Sld(sBS, "BS_BehindStuds", "Behind Studs",             1,    15,   4,    0.1,  function(v) BS.BehindStuds   = v end)
+    Tog(sBS, "BS_DistCheck",   "Distance Check",           false, function(v) BS.DistCheck   = v end)
+    Sld(sBS, "BS_DistStuds",   "Distance Check Studs",     1,    30,   7,    1,    function(v) BS.DistCheckStuds = v end)
+    Tog(sBS, "BS_AutoStuds",   "Auto Studs (Speed-based)", false, function(v) BS.AutoStuds   = v end)
+    Sld(sBS, "BS_AutoStand",   "Auto Studs Stand",         1,    15,   5.5,  0.1,  function(v) BS.AutoStandStuds = v end)
+    Sld(sBS, "BS_AutoRun",     "Auto Studs Run",           1,    15,   3.4,  0.1,  function(v) BS.AutoRunStuds  = v end)
+    Tog(sBS, "BS_DetectPing",  "Also Detect Ping",         false, function(v) BS.DetectPing  = v end)
+    Tog(sBS, "BS_MoreDirect",  "More Direct",              false, function(v) BS.MoreDirect  = v end)
+    Tog(sBS, "BS_Dashstab",    "Dashstab",                 false, function(v) BS.DashstabEnabled = v end)
+    Sld(sBS, "BS_DsDelay",     "Dashstab Start Delay (s)", 0,    1,    0.1,  0.01, function(v) BS.DsStartDelay  = v end)
+
+    local sPA = tabTwoTime:Section({ Title = "Punch Aimbot", Opened = true })
+    Tog(sPA, "PunchAimbot", "Punch Aimbot (Two-Time)", false, function(v)
+        if not v then PA_StopAiming() end
+    end)
+end
+
 local tabExtra = win:Tab({ Title = "Extra", Icon = "plus" })
 local sSpray = tabExtra:Section({ Title = "Sk8 / Spray", Opened = true })
 Tog(sSpray, "Sk8Control", "Sk8 Control Override")
-Tog(sSpray, "FastSpray",  "Fast Spray (Back & Forth)")
-Sld(sSpray, "SpraySpeed", "Spray Speed Multiplier", 0.1, 3, 0.5, 0.05)
 local sNos = tabExtra:Section({ Title = "Break Free / Pull Rope", Opened = true })
 Tog(sNos, "AutoBreakFree", "Auto Break Free (Nosferatu)")
 Tog(sNos, "AutoPullRope",  "Auto Pull Rope (Nosferatu)")
@@ -5595,7 +6745,6 @@ function applyConfigFromFlags()
             if type(F.stamGain)=="number" then stam.gain=F.stamGain end
             if type(F.stamMax)=="number" then stam.max=F.stamMax end
             if type(F.stamCurrent)=="number" then stam.current=F.stamCurrent end
-            if F.stamNegative ~= nil and shared.stamNegSet then shared.stamNegSet(F.stamNegative) end
             if shared.stamRefresh then shared.stamRefresh() end
         end
 
