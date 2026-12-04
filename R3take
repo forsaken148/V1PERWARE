@@ -1083,75 +1083,7 @@ do -- tabSettings
 local tabSettings = win:Tab({ Title = "Setting", Icon = "settings" })
 local secInterface = tabSettings:Section({ Title = "Interface", Opened = true })
 
--- Spoof Usernames
-local spoofActive = false
-local spoofText   = "V1PRWARE"
-local spoofCache  = {}
-local spoofConns  = {}
-
-local function spoofApply(lbl)
-    pcall(function()
-        if not (lbl:IsA("TextLabel") or lbl:IsA("TextButton")) then return end
-        if lbl.Name ~= "Username" then return end
-        if not spoofCache[lbl] then spoofCache[lbl] = lbl.Text end
-        if spoofActive then lbl.Text = spoofText end
-    end)
-end
-
-local function spoofRevert()
-    pcall(function()
-        for lbl, orig in pairs(spoofCache) do if lbl and lbl.Parent then lbl.Text = orig end end
-        spoofCache = {}
-    end)
-end
-
-local function spoofScan()
-    pcall(function()
-        local pg = lp:FindFirstChild("PlayerGui"); if not pg then return end
-        task.defer(function()
-            for _, root in ipairs({ pg:FindFirstChild("MainUI"), pg:FindFirstChild("TemporaryUI") }) do
-                if root then for _, obj in ipairs(root:GetDescendants()) do spoofApply(obj) end end
-            end
-        end)
-    end)
-end
-
-local function spoofWatch(root)
-    pcall(function()
-        if not root then return end
-        table.insert(spoofConns, root.DescendantAdded:Connect(function(obj)
-            if spoofActive then task.defer(spoofApply, obj) end
-        end))
-    end)
-end
-
-local function spoofStart()
-    pcall(function()
-        for _, c in ipairs(spoofConns) do if c.Connected then c:Disconnect() end end
-        spoofConns = {}
-        local pg = lp:FindFirstChild("PlayerGui"); if not pg then return end
-        spoofScan()
-        spoofWatch(pg:FindFirstChild("MainUI"))
-        spoofWatch(pg:FindFirstChild("TemporaryUI"))
-        table.insert(spoofConns, pg.ChildAdded:Connect(function(child)
-            if (child.Name == "MainUI" or child.Name == "TemporaryUI") and spoofActive then
-                task.delay(0.1, spoofScan); spoofWatch(child)
-            end
-        end))
-    end)
-end
-
-local function spoofStop()
-    pcall(function()
-        for _, c in ipairs(spoofConns) do if c.Connected then c:Disconnect() end end
-        spoofConns = {}; spoofRevert()
-    end)
-end
-
-secInterface:Toggle({
-    Title = "Spoof Usernames", Type = "Checkbox", Flag = "spoofActive", Default = spoofActive,
-    Callback = function(on) pcall(function() spoofActive = on; if on then spoofStart() else spoofStop() end end) end
-})
+-- Username spoofing removed.
 
 -- Show Chat Logs
 local chatForceEnabled = false
@@ -1204,7 +1136,7 @@ secInterface:Dropdown({
 })
 
 lp.CharacterAdded:Connect(function()
-    task.delay(1, function() pcall(function() if spoofActive then spoofStart() end; applyTimerPos() end) end)
+    task.delay(1, function() pcall(applyTimerPos) end)
 end)
 
 -- Platform Spoofer
@@ -1495,7 +1427,6 @@ end
 -- ============================================================
 
 
-shared.spoofActive_set = function(v) spoofActive=v; if v then spoofStart() else spoofStop() end end
 shared.chatForce_set = function(v)
     chatForceEnabled=v
     if chatForceConn then chatForceConn:Disconnect(); chatForceConn=nil end
@@ -5658,6 +5589,184 @@ secCinematic:Toggle({
 })
 end
 
+
+-- ============================================================
+-- FONTS & THEMES TAB
+-- ============================================================
+do
+local tabFonts = win:Tab({ Title = "Fonts", Icon = "type" })
+local secFonts = tabFonts:Section({ Title = "Game Fonts", Opened = true })
+local fontNames = {}
+for _, fontItem in ipairs(Enum.Font:GetEnumItems()) do
+    table.insert(fontNames, fontItem.Name)
+end
+table.sort(fontNames)
+
+local selectedGameFont = "Gotham"
+local fontCache = {}
+local fontConnections = {}
+
+local function applyFontToObject(obj)
+    if not obj or not obj.Parent then return end
+    if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+        if fontCache[obj] == nil then fontCache[obj] = obj.Font end
+        local ok, fontValue = pcall(function() return Enum.Font[selectedGameFont] end)
+        if ok and fontValue then
+            pcall(function() obj.Font = fontValue end)
+        end
+    end
+end
+
+local function applyGameFont()
+    local playerGui = lp:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return end
+    for _, obj in ipairs(playerGui:GetDescendants()) do
+        applyFontToObject(obj)
+    end
+end
+
+local function restoreGameFonts()
+    for obj, originalFont in pairs(fontCache) do
+        if obj and obj.Parent then pcall(function() obj.Font = originalFont end) end
+    end
+    fontCache = {}
+end
+
+secFonts:Dropdown({
+    Title = "Game Font",
+    Flag = "gameFontChoice",
+    Values = fontNames,
+    Value = selectedGameFont,
+    Callback = function(value)
+        pcall(function()
+            if type(value) == "table" then value = value[1] end
+            if type(value) ~= "string" or not Enum.Font[value] then return end
+            selectedGameFont = value
+            applyGameFont()
+        end)
+    end
+})
+
+secFonts:Button({
+    Title = "Apply Font to Game UI",
+    Callback = function() pcall(applyGameFont) end
+})
+
+secFonts:Button({
+    Title = "Restore Original Game Fonts",
+    Callback = function() pcall(restoreGameFonts) end
+})
+
+local playerGuiForFonts = lp:FindFirstChildOfClass("PlayerGui")
+if playerGuiForFonts then
+    table.insert(fontConnections, playerGuiForFonts.DescendantAdded:Connect(function(obj)
+        task.defer(applyFontToObject, obj)
+    end))
+end
+
+local secThemes = tabFonts:Section({ Title = "Game UI Color Themes", Opened = true })
+local themePalettes = {
+    ["Midnight Blue"] = { background = Color3.fromRGB(20, 28, 48), surface = Color3.fromRGB(35, 48, 76), accent = Color3.fromRGB(75, 145, 255), text = Color3.fromRGB(240, 245, 255) },
+    ["Crimson"] = { background = Color3.fromRGB(42, 18, 25), surface = Color3.fromRGB(75, 28, 40), accent = Color3.fromRGB(225, 65, 85), text = Color3.fromRGB(255, 238, 240) },
+    ["Emerald"] = { background = Color3.fromRGB(17, 38, 31), surface = Color3.fromRGB(28, 65, 49), accent = Color3.fromRGB(55, 190, 125), text = Color3.fromRGB(235, 255, 245) },
+    ["Violet"] = { background = Color3.fromRGB(31, 22, 48), surface = Color3.fromRGB(55, 37, 82), accent = Color3.fromRGB(155, 105, 235), text = Color3.fromRGB(247, 240, 255) },
+    ["Sunset"] = { background = Color3.fromRGB(55, 31, 22), surface = Color3.fromRGB(88, 48, 32), accent = Color3.fromRGB(245, 135, 65), text = Color3.fromRGB(255, 245, 232) },
+    ["Rose"] = { background = Color3.fromRGB(48, 25, 39), surface = Color3.fromRGB(82, 42, 67), accent = Color3.fromRGB(235, 105, 165), text = Color3.fromRGB(255, 240, 248) },
+    ["Monochrome"] = { background = Color3.fromRGB(25, 25, 28), surface = Color3.fromRGB(48, 48, 52), accent = Color3.fromRGB(175, 180, 190), text = Color3.fromRGB(245, 245, 245) },
+}
+local themeNames = {}
+for name in pairs(themePalettes) do table.insert(themeNames, name) end
+table.sort(themeNames)
+
+local selectedTheme = "Midnight Blue"
+local themeCache = {}
+local themeConnections = {}
+
+local function applyThemeToObject(obj, palette)
+    if not obj or not obj.Parent then return end
+    if obj:IsA("GuiObject") then
+        if themeCache[obj] == nil then
+            themeCache[obj] = {
+                BackgroundColor3 = obj.BackgroundColor3,
+                TextColor3 = (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")) and obj.TextColor3 or nil,
+                BorderColor3 = obj.BorderColor3,
+            }
+        end
+        pcall(function()
+            if obj:IsA("Frame") or obj:IsA("ScrollingFrame") then
+                obj.BackgroundColor3 = palette.background
+            elseif obj:IsA("TextButton") then
+                obj.BackgroundColor3 = palette.accent
+                obj.TextColor3 = palette.text
+            elseif obj:IsA("TextBox") then
+                obj.BackgroundColor3 = palette.surface
+                obj.TextColor3 = palette.text
+            elseif obj:IsA("TextLabel") then
+                obj.TextColor3 = palette.text
+            end
+            obj.BorderColor3 = palette.accent
+        end)
+    end
+end
+
+local function applyGameTheme()
+    local playerGui = lp:FindFirstChildOfClass("PlayerGui")
+    local palette = themePalettes[selectedTheme]
+    if not playerGui or not palette then return end
+    for _, obj in ipairs(playerGui:GetDescendants()) do
+        applyThemeToObject(obj, palette)
+    end
+end
+
+local function restoreGameTheme()
+    for obj, original in pairs(themeCache) do
+        if obj and obj.Parent then
+            pcall(function()
+                obj.BackgroundColor3 = original.BackgroundColor3
+                obj.BorderColor3 = original.BorderColor3
+                if original.TextColor3 then obj.TextColor3 = original.TextColor3 end
+            end)
+        end
+    end
+    themeCache = {}
+end
+
+secThemes:Dropdown({
+    Title = "Color Theme",
+    Flag = "gameColorTheme",
+    Values = themeNames,
+    Value = selectedTheme,
+    Callback = function(value)
+        pcall(function()
+            if type(value) == "table" then value = value[1] end
+            if type(value) ~= "string" or not themePalettes[value] then return end
+            selectedTheme = value
+            applyGameTheme()
+        end)
+    end
+})
+
+secThemes:Button({
+    Title = "Apply Color Theme to Game UI",
+    Callback = function() pcall(applyGameTheme) end
+})
+
+secThemes:Button({
+    Title = "Restore Original Game Colors",
+    Callback = function() pcall(restoreGameTheme) end
+})
+
+local playerGuiForThemes = lp:FindFirstChildOfClass("PlayerGui")
+if playerGuiForThemes then
+    table.insert(themeConnections, playerGuiForThemes.DescendantAdded:Connect(function(obj)
+        task.defer(function()
+            local palette = themePalettes[selectedTheme]
+            if palette then applyThemeToObject(obj, palette) end
+        end)
+    end))
+end
+end
+
 -- ============================================================
 -- VEERONICA TAB
 -- ============================================================
@@ -5698,25 +5807,6 @@ end
 -- ============================================================
 do
 local tabElliot = win:Tab({ Title = "Elliot", Icon = "zap" })
-
-local secRush = tabElliot:Section({ Title = "Infinite Rush Hour", Opened = true })
-secRush:Toggle({
-    Title = "Enable Infinite Rush Hour", Type = "Checkbox", Flag = "elRush", Default = false,
-    Callback = function(on)
-        pcall(function()
-            if type(State)=="table" then State.EL_EnableRush = on end
-            -- FOV sprint multiplier pattern from Flex
-            local char = lp.Character
-            if char and char.Parent and char.Parent.Name == "Survivors" and char.Name == "Elliot" then
-                local fov = char:FindFirstChild("FOVMultipliers")
-                local sprint = fov and fov:FindFirstChild("Sprinting")
-                if sprint and sprint:IsA("NumberValue") then
-                    sprint.Value = on and 1.35 or 1
-                end
-            end
-        end)
-    end
-})
 
 local secAim = tabElliot:Section({ Title = "Elliot Aimbot", Opened = true })
 secAim:Toggle({
@@ -6727,7 +6817,6 @@ function applyConfigFromFlags()
         print("[v1prware] Applying config flags...")
         local F = win.Flags
 
-        if F.spoofActive ~= nil and shared.spoofActive_set then shared.spoofActive_set(F.spoofActive) end
         if F.chatForceEnabled ~= nil and shared.chatForce_set then shared.chatForce_set(F.chatForceEnabled) end
         if F.timerSide ~= nil and shared.timerSide_set then
             local side = type(F.timerSide)=="table" and F.timerSide[1] or F.timerSide
