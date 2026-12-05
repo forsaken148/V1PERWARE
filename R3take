@@ -1083,76 +1083,6 @@ do -- tabSettings
 local tabSettings = win:Tab({ Title = "Setting", Icon = "settings" })
 local secInterface = tabSettings:Section({ Title = "Interface", Opened = true })
 
--- Spoof Usernames
-local spoofActive = false
-local spoofText   = "V1PRWARE"
-local spoofCache  = {}
-local spoofConns  = {}
-
-local function spoofApply(lbl)
-    pcall(function()
-        if not (lbl:IsA("TextLabel") or lbl:IsA("TextButton")) then return end
-        if lbl.Name ~= "Username" then return end
-        if not spoofCache[lbl] then spoofCache[lbl] = lbl.Text end
-        if spoofActive then lbl.Text = spoofText end
-    end)
-end
-
-local function spoofRevert()
-    pcall(function()
-        for lbl, orig in pairs(spoofCache) do if lbl and lbl.Parent then lbl.Text = orig end end
-        spoofCache = {}
-    end)
-end
-
-local function spoofScan()
-    pcall(function()
-        local pg = lp:FindFirstChild("PlayerGui"); if not pg then return end
-        task.defer(function()
-            for _, root in ipairs({ pg:FindFirstChild("MainUI"), pg:FindFirstChild("TemporaryUI") }) do
-                if root then for _, obj in ipairs(root:GetDescendants()) do spoofApply(obj) end end
-            end
-        end)
-    end)
-end
-
-local function spoofWatch(root)
-    pcall(function()
-        if not root then return end
-        table.insert(spoofConns, root.DescendantAdded:Connect(function(obj)
-            if spoofActive then task.defer(spoofApply, obj) end
-        end))
-    end)
-end
-
-local function spoofStart()
-    pcall(function()
-        for _, c in ipairs(spoofConns) do if c.Connected then c:Disconnect() end end
-        spoofConns = {}
-        local pg = lp:FindFirstChild("PlayerGui"); if not pg then return end
-        spoofScan()
-        spoofWatch(pg:FindFirstChild("MainUI"))
-        spoofWatch(pg:FindFirstChild("TemporaryUI"))
-        table.insert(spoofConns, pg.ChildAdded:Connect(function(child)
-            if (child.Name == "MainUI" or child.Name == "TemporaryUI") and spoofActive then
-                task.delay(0.1, spoofScan); spoofWatch(child)
-            end
-        end))
-    end)
-end
-
-local function spoofStop()
-    pcall(function()
-        for _, c in ipairs(spoofConns) do if c.Connected then c:Disconnect() end end
-        spoofConns = {}; spoofRevert()
-    end)
-end
-
-secInterface:Toggle({
-    Title = "Spoof Usernames", Type = "Checkbox", Flag = "spoofActive", Default = spoofActive,
-    Callback = function(on) pcall(function() spoofActive = on; if on then spoofStart() else spoofStop() end end) end
-})
-
 -- Show Chat Logs
 local chatForceEnabled = false
 local chatForceConn    = nil
@@ -1204,7 +1134,7 @@ secInterface:Dropdown({
 })
 
 lp.CharacterAdded:Connect(function()
-    task.delay(1, function() pcall(function() if spoofActive then spoofStart() end; applyTimerPos() end) end)
+    task.delay(1, function() pcall(applyTimerPos) end)
 end)
 
 -- Platform Spoofer
@@ -1495,7 +1425,6 @@ end
 -- ============================================================
 
 
-shared.spoofActive_set = function(v) spoofActive=v; if v then spoofStart() else spoofStop() end end
 shared.chatForce_set = function(v)
     chatForceEnabled=v
     if chatForceConn then chatForceConn:Disconnect(); chatForceConn=nil end
@@ -4173,15 +4102,12 @@ secGen:Toggle({
 
 -- Veeronica (survivor-side shortcuts)
 local secVeeS = tabSurvivor:Section({ Title = "Veeronica", Opened = true })
-local autoTrickOn = false
 secVeeS:Toggle({
     Title = "Auto Trick (Veeronica)", Type = "Checkbox", Flag = "survAutoTrick", Default = false,
     Callback = function(on)
         pcall(function()
-            autoTrickOn = on
-            if type(Feature) == "table" and Feature.SetAutoTrick then
-                Feature.SetAutoTrick(on)
-            end
+            veeAutoTrickOn = on
+            if on then veeAutoTrickStart() else veeAutoTrickStop() end
         end)
     end
 })
@@ -4645,177 +4571,6 @@ HitboxFolder.Name = "V1PR_VBHitboxes"
 HitboxFolder.Parent = workspace
 
 local SetAutoBlock
-
--- ── Punch automation (Auto Block tab) ──
-do
-    local PunchState = {
-        AutoPunch = false,
-        PunchAimbot = false,
-        Range = 55,
-        AimConnection = nil,
-        AnimationConnection = nil,
-        AttributeConnection = nil,
-        CharacterConnection = nil,
-    }
-
-    local PunchAnimations = {
-        ["87259391926321"] = true, ["140703210927645"] = true,
-        ["136007065400978"] = true, ["129843313690921"] = true,
-        ["86709774283672"] = true, ["108807732150251"] = true,
-        ["138040001965654"] = true, ["86096387000557"] = true,
-        ["144729402831182"] = true, ["149382754027381"] = true,
-        ["152406193748293"] = true, ["155783209463712"] = true,
-    }
-
-    local function PunchGetLocal()
-        local character = lp.Character
-        if not character then return nil end
-        local humanoid = character:FindFirstChildOfClass("Humanoid")
-        local root = character:FindFirstChild("HumanoidRootPart")
-        return character, humanoid, root
-    end
-
-    local function PunchGetNearestKiller(maxDistance)
-        local _, _, localRoot = PunchGetLocal()
-        if not localRoot then return nil end
-
-        local folder = getTeamFolder("Killers")
-            or (workspace:FindFirstChild("Players") and workspace.Players:FindFirstChild("Killers"))
-        if not folder then return nil end
-
-        local bestRoot, bestDistance = nil, maxDistance or PunchState.Range
-        for _, killer in ipairs(folder:GetChildren()) do
-            if killer:IsA("Model") then
-                local humanoid = killer:FindFirstChildOfClass("Humanoid")
-                local root = killer:FindFirstChild("HumanoidRootPart")
-                if humanoid and root and humanoid.Health > 0 then
-                    local distance = (localRoot.Position - root.Position).Magnitude
-                    if distance <= bestDistance then
-                        bestRoot, bestDistance = root, distance
-                    end
-                end
-            end
-        end
-        return bestRoot
-    end
-
-    local function PunchFire()
-        local remote
-        pcall(function() remote = hbGetRemote() end)
-        if not remote or not remote:IsA("RemoteEvent") then return false end
-        local ok = pcall(function()
-            remote:FireServer("UseActorAbility", { "Punch" })
-        end)
-        return ok
-    end
-
-    local function PunchStopAim()
-        if PunchState.AimConnection then
-            PunchState.AimConnection:Disconnect()
-            PunchState.AimConnection = nil
-        end
-    end
-
-    local function PunchStartAim()
-        PunchStopAim()
-        PunchState.AimConnection = svc.Run.Heartbeat:Connect(function()
-            if not PunchState.PunchAimbot then PunchStopAim(); return end
-            local _, humanoid, localRoot = PunchGetLocal()
-            if not humanoid or humanoid.Health <= 0 or not localRoot then
-                PunchStopAim()
-                return
-            end
-
-            local target = PunchGetNearestKiller(PunchState.Range)
-            if not target or not target.Parent then return end
-
-            local direction = target.Position - localRoot.Position
-            direction = Vector3.new(direction.X, 0, direction.Z)
-            if direction.Magnitude < 0.01 then return end
-
-            localRoot.CFrame = CFrame.new(localRoot.Position, localRoot.Position + direction.Unit)
-            local camera = workspace.CurrentCamera
-            if camera then
-                camera.CFrame = CFrame.new(camera.CFrame.Position, target.Position)
-            end
-        end)
-    end
-
-    local function PunchHookCharacter()
-        PunchStopAim()
-        if PunchState.AnimationConnection then
-            PunchState.AnimationConnection:Disconnect()
-            PunchState.AnimationConnection = nil
-        end
-        if PunchState.AttributeConnection then
-            PunchState.AttributeConnection:Disconnect()
-            PunchState.AttributeConnection = nil
-        end
-
-        local character, humanoid = PunchGetLocal()
-        if not character or not humanoid then return end
-
-        PunchState.AnimationConnection = humanoid.AnimationPlayed:Connect(function(track)
-            if not PunchState.PunchAimbot then return end
-            local animation = track.Animation
-            if not animation then return end
-            local id = animation.AnimationId:match("%d+")
-            if id and PunchAnimations[id] then
-                PunchStartAim()
-                track.Stopped:Connect(PunchStopAim)
-            end
-        end)
-
-        PunchState.AttributeConnection = character:GetAttributeChangedSignal("TimesHit"):Connect(function()
-            if not PunchState.AutoPunch then return end
-            local _, currentHumanoid = PunchGetLocal()
-            if not currentHumanoid or currentHumanoid.Health <= 0 then return end
-            if PunchGetNearestKiller(PunchState.Range) then
-                task.delay(0.08, function()
-                    if PunchState.AutoPunch then
-                        local _, h = PunchGetLocal()
-                        if h and h.Health > 0 then PunchFire() end
-                    end
-                end)
-            end
-        end)
-    end
-
-    PunchState.CharacterConnection = lp.CharacterAdded:Connect(function()
-        task.delay(0.5, PunchHookCharacter)
-    end)
-    if lp.Character then task.defer(PunchHookCharacter) end
-
-    local punchSection = tabAutoBlock:Section({ Title = "Punch Features", Opened = true })
-    punchSection:Toggle({
-        Title = "Auto Punch",
-        Type = "Checkbox",
-        Flag = "abAutoPunch",
-        Default = false,
-        Callback = function(on)
-            PunchState.AutoPunch = on
-        end
-    })
-    punchSection:Toggle({
-        Title = "Punch Aimbot",
-        Type = "Checkbox",
-        Flag = "abPunchAimbot",
-        Default = false,
-        Callback = function(on)
-            PunchState.PunchAimbot = on
-            if not on then PunchStopAim() end
-        end
-    })
-    punchSection:Slider({
-        Title = "Punch Target Range",
-        Flag = "abPunchRange",
-        Step = 1,
-        Value = { Min = 10, Max = 100, Default = 55 },
-        Callback = function(value)
-            PunchState.Range = value
-        end
-    })
-end
 
 -- ── ViperBlock engine ──
 do -- VB scope
@@ -5829,18 +5584,290 @@ secCinematic:Toggle({
 })
 end
 
+
 -- ============================================================
+-- FONTS & THEMES TAB
+-- ============================================================
+do
+local tabFonts = win:Tab({ Title = "Fonts", Icon = "type" })
+local secFonts = tabFonts:Section({ Title = "Game Fonts", Opened = true })
+
+-- WindUI is commonly parented under gethui()/CoreGui, not PlayerGui.
+-- Include all accessible UI roots so the theme actually reaches this hub too.
+local function getVisualRoots()
+    local roots, seen = {}, {}
+    local function add(root)
+        if root and not seen[root] then
+            seen[root] = true
+            table.insert(roots, root)
+        end
+    end
+    add(lp:FindFirstChildOfClass("PlayerGui"))
+    pcall(function() add(game:GetService("CoreGui")) end)
+    if type(gethui) == "function" then
+        pcall(function() add(gethui()) end)
+    end
+    return roots
+end
+
+local function forEachVisualObject(callback)
+    for _, root in ipairs(getVisualRoots()) do
+        pcall(function()
+            callback(root)
+            for _, obj in ipairs(root:GetDescendants()) do
+                callback(obj)
+            end
+        end)
+    end
+end
+
+local fontNames = {}
+for _, fontItem in ipairs(Enum.Font:GetEnumItems()) do
+    table.insert(fontNames, fontItem.Name)
+end
+table.sort(fontNames)
+
+local selectedGameFont = "Gotham"
+local fontCache = {}
+
+local function applyFontToObject(obj)
+    if not obj or not obj.Parent then return end
+    if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+        if fontCache[obj] == nil then fontCache[obj] = obj.Font end
+        local fontValue = Enum.Font[selectedGameFont]
+        if fontValue then pcall(function() obj.Font = fontValue end) end
+    end
+end
+
+local function applyGameFont()
+    forEachVisualObject(applyFontToObject)
+end
+
+local function restoreGameFonts()
+    for obj, originalFont in pairs(fontCache) do
+        if obj and obj.Parent then pcall(function() obj.Font = originalFont end) end
+    end
+    fontCache = {}
+end
+
+secFonts:Dropdown({
+    Title = "Game Font",
+    Flag = "gameFontChoice",
+    Values = fontNames,
+    Value = selectedGameFont,
+    Callback = function(value)
+        pcall(function()
+            if type(value) == "table" then value = value[1] end
+            if type(value) ~= "string" or not Enum.Font[value] then return end
+            selectedGameFont = value
+            applyGameFont()
+        end)
+    end
+})
+
+secFonts:Button({ Title = "Apply Font to UI", Callback = function() pcall(applyGameFont) end })
+secFonts:Button({ Title = "Restore Original Fonts", Callback = function() pcall(restoreGameFonts) end })
+
+local secThemes = tabFonts:Section({ Title = "UI Color Themes", Opened = true })
+local themePalettes = {
+    ["Midnight Blue"] = { background = Color3.fromRGB(20, 28, 48), surface = Color3.fromRGB(35, 48, 76), accent = Color3.fromRGB(75, 145, 255), text = Color3.fromRGB(240, 245, 255) },
+    ["Crimson"] = { background = Color3.fromRGB(42, 18, 25), surface = Color3.fromRGB(75, 28, 40), accent = Color3.fromRGB(225, 65, 85), text = Color3.fromRGB(255, 238, 240) },
+    ["Emerald"] = { background = Color3.fromRGB(17, 38, 31), surface = Color3.fromRGB(28, 65, 49), accent = Color3.fromRGB(55, 190, 125), text = Color3.fromRGB(235, 255, 245) },
+    ["Violet"] = { background = Color3.fromRGB(31, 22, 48), surface = Color3.fromRGB(55, 37, 82), accent = Color3.fromRGB(155, 105, 235), text = Color3.fromRGB(247, 240, 255) },
+    ["Sunset"] = { background = Color3.fromRGB(55, 31, 22), surface = Color3.fromRGB(88, 48, 32), accent = Color3.fromRGB(245, 135, 65), text = Color3.fromRGB(255, 245, 232) },
+    ["Rose"] = { background = Color3.fromRGB(48, 25, 39), surface = Color3.fromRGB(82, 42, 67), accent = Color3.fromRGB(235, 105, 165), text = Color3.fromRGB(255, 240, 248) },
+    ["Monochrome"] = { background = Color3.fromRGB(25, 25, 28), surface = Color3.fromRGB(48, 48, 52), accent = Color3.fromRGB(175, 180, 190), text = Color3.fromRGB(245, 245, 245) },
+}
+local themeNames = {}
+for name in pairs(themePalettes) do table.insert(themeNames, name) end
+table.sort(themeNames)
+
+local selectedTheme = "Midnight Blue"
+local themeCache = {}
+local strokeCache = {}
+
+local function applyThemeToObject(obj, palette)
+    if not obj or not obj.Parent then return end
+
+    if obj:IsA("GuiObject") then
+        if themeCache[obj] == nil then
+            themeCache[obj] = {
+                BackgroundColor3 = obj.BackgroundColor3,
+                TextColor3 = (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")) and obj.TextColor3 or nil,
+                BorderColor3 = obj.BorderColor3,
+            }
+        end
+
+        pcall(function()
+            if obj:IsA("Frame") or obj:IsA("ScrollingFrame") then
+                obj.BackgroundColor3 = palette.background
+            elseif obj:IsA("TextButton") or obj:IsA("ImageButton") then
+                obj.BackgroundColor3 = palette.accent
+                if obj:IsA("TextButton") then obj.TextColor3 = palette.text end
+            elseif obj:IsA("TextBox") then
+                obj.BackgroundColor3 = palette.surface
+                obj.TextColor3 = palette.text
+            elseif obj:IsA("TextLabel") then
+                obj.TextColor3 = palette.text
+            elseif obj:IsA("ImageLabel") then
+                if obj.BackgroundTransparency < 1 then obj.BackgroundColor3 = palette.surface end
+            end
+            obj.BorderColor3 = palette.accent
+        end)
+    elseif obj:IsA("UIStroke") then
+        if strokeCache[obj] == nil then strokeCache[obj] = obj.Color end
+        pcall(function() obj.Color = palette.accent end)
+    end
+end
+
+local function applyGameTheme()
+    local palette = themePalettes[selectedTheme]
+    if not palette then return end
+    forEachVisualObject(function(obj)
+        applyThemeToObject(obj, palette)
+    end)
+    print("[V1PRWARE] Applied " .. selectedTheme .. " theme to accessible UI roots")
+end
+
+local function restoreGameTheme()
+    for obj, original in pairs(themeCache) do
+        if obj and obj.Parent then
+            pcall(function()
+                obj.BackgroundColor3 = original.BackgroundColor3
+                obj.BorderColor3 = original.BorderColor3
+                if original.TextColor3 then obj.TextColor3 = original.TextColor3 end
+            end)
+        end
+    end
+    for stroke, originalColor in pairs(strokeCache) do
+        if stroke and stroke.Parent then pcall(function() stroke.Color = originalColor end) end
+    end
+    themeCache, strokeCache = {}, {}
+end
+
+secThemes:Dropdown({
+    Title = "Color Theme",
+    Flag = "gameColorTheme",
+    Values = themeNames,
+    Value = selectedTheme,
+    Callback = function(value)
+        pcall(function()
+            if type(value) == "table" then value = value[1] end
+            if type(value) ~= "string" or not themePalettes[value] then return end
+            selectedTheme = value
+            applyGameTheme()
+        end)
+    end
+})
+
+secThemes:Button({ Title = "Apply Theme Now", Callback = function() pcall(applyGameTheme) end })
+secThemes:Button({ Title = "Restore Original Colors", Callback = function() pcall(restoreGameTheme) end })
+
+-- Watch all roots for newly-created UI so the selected theme persists.
+local watchedRoots = {}
+local function watchVisualRoots()
+    for _, root in ipairs(getVisualRoots()) do
+        if not watchedRoots[root] then
+            watchedRoots[root] = true
+            pcall(function()
+                root.DescendantAdded:Connect(function(obj)
+                    task.defer(function()
+                        local palette = themePalettes[selectedTheme]
+                        if palette then
+                            applyThemeToObject(obj, palette)
+                        end
+                        applyFontToObject(obj)
+                    end)
+                end)
+            end)
+        end
+    end
+end
+watchVisualRoots()
+task.delay(2, watchVisualRoots)
+task.delay(5, watchVisualRoots)
+end
+
 -- VEERONICA TAB
 -- ============================================================
 do
 local tabVee = win:Tab({ Title = "Veeronica", Icon = "sparkles" })
 
 local secTrick = tabVee:Section({ Title = "Auto Trick", Opened = true })
+
+-- Auto Trick implementation
+local veeAutoTrickOn = false
+local veeAutoTrickThread = nil
+
+local function veeTrickGetButton()
+    local pg = lp:FindFirstChildOfClass("PlayerGui"); if not pg then return nil end
+    local ui = pg:FindFirstChild("MainUI"); if not ui then return nil end
+    local ac = ui:FindFirstChild("AbilityContainer"); if not ac then return nil end
+    return ac:FindFirstChild("Trick") or ac:FindFirstChild("Sk8Trick") or ac:FindFirstChild("Ollie")
+end
+
+local function veeTrickGetRemote()
+    local ok, re = pcall(function() return svc.RS.Modules.Network.Network:FindFirstChild("RemoteEvent") end)
+    return ok and re or nil
+end
+
+local function veeTrickFire()
+    pcall(function()
+        local btn = veeTrickGetButton()
+        if btn and getconnections then
+            for _, sig in ipairs({btn.MouseButton1Down, btn.MouseButton1Click, btn.Activated}) do
+                for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
+            end
+        end
+        local net = getNetwork()
+        if net and type(net.FireServerConnection) == "function" then
+            pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Trick") end)
+            pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Sk8Trick") end)
+        end
+        local re = veeTrickGetRemote()
+        if re then
+            pcall(function() re:FireServer("UseActorAbility", { "Trick" }) end)
+            pcall(function() re:FireServer("UseActorAbility", { "Sk8Trick" }) end)
+        end
+    end)
+end
+
+local function veeIsSkating()
+    local char = lp.Character; if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    return hrp and (hrp:FindFirstChild("SkatePointer") ~= nil or hrp:FindFirstChild("S8VFX") ~= nil)
+        or (char:GetAttribute("NoFallSlow") == true)
+end
+
+local function veeAutoTrickStart()
+    if veeAutoTrickThread then return end
+    veeAutoTrickThread = task.spawn(function()
+        while veeAutoTrickOn do
+            pcall(function()
+                local char = lp.Character
+                if char and (char.Name == "Veeronica" or char:GetAttribute("CharacterName") == "Veeronica") then
+                    if veeIsSkating() then
+                        veeTrickFire()
+                    end
+                end
+            end)
+            task.wait(0.4)
+        end
+        veeAutoTrickThread = nil
+    end)
+end
+
+local function veeAutoTrickStop()
+    veeAutoTrickOn = false
+    if veeAutoTrickThread then task.cancel(veeAutoTrickThread); veeAutoTrickThread = nil end
+end
+
 secTrick:Toggle({
     Title = "Auto Trick", Type = "Checkbox", Flag = "veeAutoTrick", Default = false,
     Callback = function(on)
         pcall(function()
-            if type(Feature)=="table" and Feature.SetAutoTrick then Feature.SetAutoTrick(on) end
+            veeAutoTrickOn = on
+            if on then veeAutoTrickStart() else veeAutoTrickStop() end
         end)
     end
 })
@@ -5869,25 +5896,6 @@ end
 -- ============================================================
 do
 local tabElliot = win:Tab({ Title = "Elliot", Icon = "zap" })
-
-local secRush = tabElliot:Section({ Title = "Infinite Rush Hour", Opened = true })
-secRush:Toggle({
-    Title = "Enable Infinite Rush Hour", Type = "Checkbox", Flag = "elRush", Default = false,
-    Callback = function(on)
-        pcall(function()
-            if type(State)=="table" then State.EL_EnableRush = on end
-            -- FOV sprint multiplier pattern from Flex
-            local char = lp.Character
-            if char and char.Parent and char.Parent.Name == "Survivors" and char.Name == "Elliot" then
-                local fov = char:FindFirstChild("FOVMultipliers")
-                local sprint = fov and fov:FindFirstChild("Sprinting")
-                if sprint and sprint:IsA("NumberValue") then
-                    sprint.Value = on and 1.35 or 1
-                end
-            end
-        end)
-    end
-})
 
 local secAim = tabElliot:Section({ Title = "Elliot Aimbot", Opened = true })
 secAim:Toggle({
@@ -6765,8 +6773,76 @@ do
     end)
 
     -- ── Punch Aimbot ────────────────────────────────────────────
-    -- Punch aimbot moved to the Auto Block tab.
+    local PA_Anims = {}
+    for _, id in ipairs({"87259391926321","140703210927645","136007065400978","129843313690921",
+        "86709774283672","108807732150251","138040001965654","86096387000557",
+        "144729402831182","149382754027381","152406193748293","155783209463712"}) do
+        PA_Anims["rbxassetid://" .. id] = true
+    end
 
+    local PA_Conn
+    local function PA_StopAiming()
+        if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
+    end
+
+    local function PA_GetNearestKillerRoot()
+        if not LocalRoot then return nil end
+        local best, bestDist = nil, math.huge
+        if KillersFolder then
+            for _, k in ipairs(KillersFolder:GetChildren()) do
+                local root = k:FindFirstChild("HumanoidRootPart")
+                local hum  = k:FindFirstChildOfClass("Humanoid")
+                if root and hum and hum.Health > 0 then
+                    local mag = (LocalRoot.Position - root.Position).Magnitude
+                    if mag < bestDist then best = root; bestDist = mag end
+                end
+            end
+        end
+        if not best then
+            for _, plr in ipairs(game:GetService("Players"):GetPlayers()) do
+                if plr ~= LocalPlayer and plr.Character then
+                    local hum  = plr.Character:FindFirstChildOfClass("Humanoid")
+                    local root = plr.Character:FindFirstChild("HumanoidRootPart")
+                    if hum and root and hum.Health > 0 and hum.MaxHealth > 500 then
+                        local mag = (LocalRoot.Position - root.Position).Magnitude
+                        if mag < bestDist then best = root; bestDist = mag end
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    local function PA_StartAiming()
+        PA_StopAiming()
+        PA_Conn = RunService.Heartbeat:Connect(function()
+            if not FS.PunchAimbot or not LocalRoot then return end
+            local target = PA_GetNearestKillerRoot(); if not target then return end
+            local dir = target.Position - LocalRoot.Position
+            dir = Vector3.new(dir.X, 0, dir.Z)
+            if dir.Magnitude < 0.01 then return end
+            LocalRoot.CFrame = CFrame.new(LocalRoot.Position, LocalRoot.Position + dir.Unit)
+            local cam = workspace.CurrentCamera
+            if cam then cam.CFrame = CFrame.new(cam.CFrame.Position, target.Position) end
+        end)
+    end
+
+    local PA_AnimConn
+    local function PA_HookAnimations()
+        if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
+        PA_StopAiming()
+        if not LocalHumanoid then return end
+        PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+            local anim = track.Animation; if not anim then return end
+            local rawId = anim.AnimationId
+            local normId = rawId:match("%d+") and ("rbxassetid://" .. rawId:match("%d+")) or rawId
+            if PA_Anims[normId] and FS.PunchAimbot then
+                PA_StartAiming()
+                track.Stopped:Connect(PA_StopAiming)
+            end
+        end)
+    end
+    table.insert(CharacterCallbacks, PA_HookAnimations)
 
     -- ── UI ──────────────────────────────────────────────────────
     local sBS = tabTwoTime:Section({ Title = "Auto Backstab", Opened = true })
@@ -6784,7 +6860,10 @@ do
     Tog(sBS, "BS_Dashstab",    "Dashstab",                 false, function(v) BS.DashstabEnabled = v end)
     Sld(sBS, "BS_DsDelay",     "Dashstab Start Delay (s)", 0,    1,    0.1,  0.01, function(v) BS.DsStartDelay  = v end)
 
-    -- Punch Aimbot controls are now in the Auto Block tab.
+    local sPA = tabTwoTime:Section({ Title = "Punch Aimbot", Opened = true })
+    Tog(sPA, "PunchAimbot", "Punch Aimbot (Two-Time)", false, function(v)
+        if not v then PA_StopAiming() end
+    end)
 end
 
 local tabExtra = win:Tab({ Title = "Extra", Icon = "plus" })
@@ -6827,7 +6906,6 @@ function applyConfigFromFlags()
         print("[v1prware] Applying config flags...")
         local F = win.Flags
 
-        if F.spoofActive ~= nil and shared.spoofActive_set then shared.spoofActive_set(F.spoofActive) end
         if F.chatForceEnabled ~= nil and shared.chatForce_set then shared.chatForce_set(F.chatForceEnabled) end
         if F.timerSide ~= nil and shared.timerSide_set then
             local side = type(F.timerSide)=="table" and F.timerSide[1] or F.timerSide
