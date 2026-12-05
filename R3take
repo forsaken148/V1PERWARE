@@ -1021,7 +1021,7 @@ local ConfigManager = win.ConfigManager
 local v1prConfig = ConfigManager:CreateConfig("v1prware")
 
 win:SetToggleKey(Enum.KeyCode.L)
-pcall(function() ui:SetFont("rbxasset://fonts/families/AccanthisADFStd.json") end)
+-- Keep WindUI on its native sizing; the old custom family caused oversized text on some clients.
 
 pcall(function()
     win:EditOpenButton({
@@ -1525,9 +1525,11 @@ stamApply = function()
         stamSet(m, "StaminaGain", stam.gain)
         stamSet(m, "StaminaLoss", stam.loss)
     end
-    local noLoss = stam.noLoss or (stam.on and stamIsKiller())
-    if noLoss then
+    -- Infinite stamina is role-agnostic: survivors and killers use the same
+    -- Sprinting module, but the game can reinitialize its fields during a round.
+    if stam.noLoss then
         stamSet(m, "StaminaLossDisabled", true)
+        stamSet(m, "Stamina", tonumber(m.MaxStamina) or stam.max)
     elseif stam.captured.StaminaLossDisabled and not stam.negative then
         m.StaminaLossDisabled = stam.originals.StaminaLossDisabled or false
     end
@@ -1548,7 +1550,7 @@ local function stamRefresh()
             stam.thread = task.spawn(function()
                 while stamActive() do
                     pcall(stamApply)
-                    task.wait(0.25)
+                    task.wait(stam.noLoss and 0.08 or 0.25)
                 end
                 stam.thread = nil
                 if not stamActive() then pcall(stamRestore) end
@@ -2443,7 +2445,7 @@ shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetE
 local tabGen     = win:Tab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
-secGenAuto:Toggle({ Title = "Auto Solve", Type = "Checkbox", Flag = "flowOn", Default = false,
+secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
 secGenAuto:Slider({ Title = "Start Delay (s)", Flag = "genStartDelay", Step = 0.1, Value = { Min = 0, Max = 5, Default = 1.5 },
     Callback = function(v) pcall(function() GenConfig.StartDelay = v end) end })
@@ -4088,17 +4090,7 @@ end -- tabMusic
 do
 local tabSurvivor = win:Tab({ Title = "Survivor", Icon = "user" })
 
--- Generator (mirror of Global/Generator auto-solve already present)
-local secGen = tabSurvivor:Section({ Title = "Generator", Opened = true })
-secGen:Toggle({
-    Title = "Auto Generator", Type = "Checkbox", Flag = "survAutoGen", Default = false,
-    Callback = function(on)
-        pcall(function()
-            if win.Flags then win.Flags.flowOn = on end
-            if shared.gen then shared.gen.setEnabled(on) end
-        end)
-    end
-})
+-- Generator controls are consolidated in the Generator tab.
 
 -- Veeronica (survivor-side shortcuts)
 local secVeeS = tabSurvivor:Section({ Title = "Veeronica", Opened = true })
@@ -5602,10 +5594,46 @@ local function getVisualRoots()
             table.insert(roots, root)
         end
     end
-    add(lp:FindFirstChildOfClass("PlayerGui"))
-    pcall(function() add(game:GetService("CoreGui")) end)
+
+    -- WindUI owns a ScreenGui under CoreGui/gethui on executor clients.
+    -- Restrict styling to that hub instead of recoloring the entire game UI.
+    local candidates = {}
+    pcall(function() table.insert(candidates, game:GetService("CoreGui")) end)
     if type(gethui) == "function" then
-        pcall(function() add(gethui()) end)
+        pcall(function() table.insert(candidates, gethui()) end)
+    end
+    pcall(function()
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        if pg then table.insert(candidates, pg) end
+    end)
+
+    for _, container in ipairs(candidates) do
+        pcall(function()
+            for _, obj in ipairs(container:GetDescendants()) do
+                if obj:IsA("ScreenGui") then
+                    local n = string.lower(obj.Name)
+                    if n:find("windui", 1, true) or n:find("v1prware", 1, true) then
+                        add(obj)
+                    end
+                end
+            end
+        end)
+    end
+
+    -- Some WindUI builds parent their screen directly beneath gethui and use
+    -- a generated name. Identify the hub by its visible window title.
+    if #roots == 0 then
+        for _, container in ipairs(candidates) do
+            pcall(function()
+                for _, obj in ipairs(container:GetDescendants()) do
+                    if obj:IsA("TextLabel") and obj.Text == "V1PRWARE" then
+                        local node = obj
+                        while node and not node:IsA("ScreenGui") do node = node.Parent end
+                        if node then add(node) end
+                    end
+                end
+            end)
+        end
     end
     return roots
 end
@@ -5633,9 +5661,18 @@ local fontCache = {}
 local function applyFontToObject(obj)
     if not obj or not obj.Parent then return end
     if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
-        if fontCache[obj] == nil then fontCache[obj] = obj.Font end
+        if fontCache[obj] == nil then
+            fontCache[obj] = { Font = obj.Font, TextSize = obj.TextSize, TextScaled = obj.TextScaled }
+        end
         local fontValue = Enum.Font[selectedGameFont]
-        if fontValue then pcall(function() obj.Font = fontValue end) end
+        if fontValue then
+            pcall(function()
+                obj.Font = fontValue
+                -- TextScaled can expand labels dramatically when their parent resizes.
+                obj.TextScaled = false
+                obj.TextSize = math.clamp(obj.TextSize, 10, 18)
+            end)
+        end
     end
 end
 
@@ -5644,8 +5681,14 @@ local function applyGameFont()
 end
 
 local function restoreGameFonts()
-    for obj, originalFont in pairs(fontCache) do
-        if obj and obj.Parent then pcall(function() obj.Font = originalFont end) end
+    for obj, original in pairs(fontCache) do
+        if obj and obj.Parent then
+            pcall(function()
+                obj.Font = original.Font
+                obj.TextSize = original.TextSize
+                obj.TextScaled = original.TextScaled
+            end)
+        end
     end
     fontCache = {}
 end
@@ -5712,7 +5755,7 @@ local function applyThemeToObject(obj, palette)
             elseif obj:IsA("ImageLabel") then
                 if obj.BackgroundTransparency < 1 then obj.BackgroundColor3 = palette.surface end
             end
-            obj.BorderColor3 = palette.accent
+            if obj.BorderSizePixel > 0 then obj.BorderColor3 = palette.accent end
         end)
     elseif obj:IsA("UIStroke") then
         if strokeCache[obj] == nil then strokeCache[obj] = obj.Color end
