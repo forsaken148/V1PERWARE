@@ -2526,6 +2526,74 @@ secAimbot:Slider({ Title="Lock Time (s)",       Flag="aimLockTime", Step=0.1,  V
 secAimbot:Slider({ Title="Max Distance",        Flag="aimMaxDist", Step=5,    Value={Min=5,   Max=100, Default=aim.maxDist},  Callback=function(v) pcall(function() aim.maxDist=v end) end })
 secAimbot:Slider({ Title="Rotation Smoothing",  Flag="aimSmooth", Step=0.05, Value={Min=0.05,Max=1.0, Default=aim.smooth},  Callback=function(v) pcall(function() aim.smooth=v end) end })
 
+-- Automatic killer basic attack (M1)
+-- Select the actor's primary attack identifier: different killers use different names.
+local autoM1 = { Enabled = false, Range = 12, Cooldown = 0.8, Ability = "Slash", LastFire = 0, Busy = false }
+
+local function autoM1NearestSurvivor()
+    local character = lp.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local survivors = getTeamFolder("Survivors")
+    if not root or not survivors then return nil end
+    local nearest, nearestDistance = nil, autoM1.Range
+    for _, model in ipairs(survivors:GetChildren()) do
+        if model:IsA("Model") then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            local targetRoot = model:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and targetRoot then
+                local distance = (targetRoot.Position - root.Position).Magnitude
+                if distance <= nearestDistance then nearest, nearestDistance = model, distance end
+            end
+        end
+    end
+    return nearest
+end
+
+local function autoM1Fire()
+    local network = getNetwork()
+    if not network or type(network.FireServerConnection) ~= "function" then return false end
+    return pcall(function()
+        network:FireServerConnection("UseActorAbility", "REMOTE_EVENT", autoM1.Ability)
+    end)
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.06)
+        if autoM1.Enabled then
+            pcall(function()
+                if not aimAmIKiller() or autoM1.Busy or not autoM1NearestSurvivor() then return end
+                local now = os.clock()
+                if now - autoM1.LastFire < autoM1.Cooldown then return end
+                autoM1.Busy = true
+                if autoM1Fire() then autoM1.LastFire = now end
+                autoM1.Busy = false
+            end)
+        end
+    end
+end)
+
+local secAutoM1 = tabKiller:Section({ Title = "Auto M1", Opened = true })
+secAutoM1:Toggle({
+    Title = "Auto M1 (Survivor in Range)", Type = "Checkbox", Flag = "autoM1On", Default = false,
+    Callback = function(on) pcall(function() autoM1.Enabled = on end) end
+})
+secAutoM1:Dropdown({
+    Title = "M1 Ability", Flag = "autoM1Ability", Values = { "Slash", "Punch", "Stab" }, Value = "Slash",
+    Callback = function(value) pcall(function()
+        if type(value) == "table" then value = value[1] end
+        if value == "Slash" or value == "Punch" or value == "Stab" then autoM1.Ability = value end
+    end) end
+})
+secAutoM1:Slider({ Title = "M1 Range", Flag = "autoM1Range", Step = 1,
+    Value = { Min = 5, Max = 35, Default = autoM1.Range },
+    Callback = function(value) pcall(function() autoM1.Range = math.clamp(tonumber(value) or 12, 5, 35) end) end
+})
+secAutoM1:Slider({ Title = "M1 Cooldown (s)", Flag = "autoM1Cooldown", Step = 0.05,
+    Value = { Min = 0.2, Max = 2.5, Default = autoM1.Cooldown },
+    Callback = function(value) pcall(function() autoM1.Cooldown = math.clamp(tonumber(value) or 0.8, 0.2, 2.5) end) end
+})
+
 -- Anti-Backstab
 local secABS = tabKiller:Section({ Title = "Anti-Backstab", Opened = true })
 
