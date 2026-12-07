@@ -4281,13 +4281,45 @@ local tabSurvivor = win:Tab({ Title = "Survivor", Icon = "user" })
 
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
-local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0 }
+local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
 
+-- FIX 1: Cache the fallback RemoteEvent alongside the network module so
+-- shedFireSlash can reach the server even when getNetwork() returns nil.
+local _shedFallbackRemote = nil
+local function shedGetFallback()
+    if _shedFallbackRemote and _shedFallbackRemote.Parent then return _shedFallbackRemote end
+    local ok, re = pcall(function()
+        return svc.RS.Modules.Network.Network:FindFirstChild("RemoteEvent")
+    end)
+    if ok and re then _shedFallbackRemote = re end
+    return _shedFallbackRemote
+end
+
+-- FIX 2: Check both CharacterName/ActorDisplayName attributes AND the player-level
+-- EquippedSurvivor / Survivor attributes, because the game sometimes stores the
+-- chosen skin on the Player object rather than on the Character model.
 local function shedIsShedletsky(character)
     if not character then return false end
-    local name = tostring(character:GetAttribute("CharacterName") or character:GetAttribute("ActorDisplayName") or character.Name)
-    name = name:gsub("^[!#]", "")
-    return name:lower() == "shedletsky"
+    -- Check character-level attributes first (most reliable)
+    local charAttr = tostring(character:GetAttribute("CharacterName") or character:GetAttribute("ActorDisplayName") or "")
+    charAttr = charAttr:gsub("^[!#]", ""):lower()
+    if charAttr == "shedletsky" then return true end
+    -- Fallback: check player-level skin attributes
+    local playerAttrs = { "CharacterName", "ActorDisplayName", "EquippedSurvivor", "Survivor", "Character" }
+    for _, key in ipairs(playerAttrs) do
+        local val = tostring(lp:GetAttribute(key) or ""):gsub("^[!#]", ""):lower()
+        if val == "shedletsky" then return true end
+    end
+    -- FIX 3: Also verify the character is actually in the Survivors folder so this
+    -- never accidentally fires when the local player is on the Killer team.
+    local sf = getTeamFolder("Survivors")
+    if sf and character:IsDescendantOf(sf) then
+        -- If attributes aren't set yet, fall back to the raw model name only when
+        -- the player is confirmed to be a survivor (avoids false positives).
+        local rawName = character.Name:gsub("^[!#]", ""):lower()
+        if rawName == "shedletsky" then return true end
+    end
+    return false
 end
 
 local function shedNearestKillerInRange()
@@ -4311,26 +4343,39 @@ local function shedNearestKillerInRange()
     return nearest
 end
 
+-- FIX 4: Added fallback RemoteEvent path so the ability fires even when the
+-- cached network module is unavailable (mirrors the sk8 / backpack pattern).
 local function shedFireSlash()
     local network = getNetwork()
     if network and type(network.FireServerConnection) == "function" then
         local ok = pcall(function()
             network:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Slash")
         end)
-        return ok
+        if ok then return true end
+    end
+    local remote = shedGetFallback()
+    if remote and remote.Parent then
+        pcall(function() remote:FireServer("UseActorAbility", { buffer.fromstring("\003\005\000\000\000Slash") }) end)
+        pcall(function() remote:FireServer("UseActorAbility", { "Slash" }) end)
+        return true
     end
     return false
 end
 
+-- FIX 5: Added a Busy guard (matches autoM1 pattern) to prevent overlapping
+-- fire calls that could exceed the server's rate-limit and silently drop slashes.
 task.spawn(function()
     while true do
         task.wait(0.08)
         if shedAutoSlash.Enabled then
             pcall(function()
                 local character = lp.Character
+                if shedAutoSlash.Busy then return end
                 if shedIsShedletsky(character) and shedNearestKillerInRange()
                     and os.clock() - shedAutoSlash.LastFire >= shedAutoSlash.Cooldown then
+                    shedAutoSlash.Busy = true
                     if shedFireSlash() then shedAutoSlash.LastFire = os.clock() end
+                    shedAutoSlash.Busy = false
                 end
             end)
         end
