@@ -6770,9 +6770,21 @@ do
         Callback = function(v) CloneAuto.Range = v end })
     local secCloneLMS = tabClone:Section({ Title = "007n7 LMS Abilities", Opened = true })
     secCloneLMS:Toggle({ Title = "Use Clone in LMS", Type = "Checkbox", Flag = "lmsN7Clone", Default = false,
-        Callback = function(on) local a = shared.lmsAutoAbilities; if a then a.Clone.Enabled = on; if not on then a.Clone.LastRound = false end end })
+        Callback = function(on)
+            local a = shared.lmsAutoAbilities
+            if a then
+                a.Clone.Enabled = on
+                if not on then a.Clone.LastRound = false end
+            end
+        end })
     secCloneLMS:Toggle({ Title = "Use C00lgui in LMS", Type = "Checkbox", Flag = "lmsN7C00lgui", Default = false,
-        Callback = function(on) local a = shared.lmsAutoAbilities; if a then a.C00lgui.Enabled = on; if not on then a.C00lgui.LastRound = false end end })
+        Callback = function(on)
+            local a = shared.lmsAutoAbilities
+            if a then
+                a.C00lgui.Enabled = on
+                if not on then a.C00lgui.LastRound = false end
+            end
+        end })
 end
 
 task.spawn(function()
