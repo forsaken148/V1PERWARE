@@ -2006,7 +2006,7 @@ end
 
 local GenConfig, MinigameSolver, installMinigameHooks
 do
-local MinigameFolder, FlowBoardModule, LockBoardModule, FlowInputModule, GearInputModule, LockInputModule, ConnectInputModule
+local MinigameFolder, FlowBoardModule, LockBoardModule, FlowInputModule, GearInputModule, LockInputModule, ConnectInputModule, ExtraInputModule
 local function findModuleByName(root, name)
     if not root then return nil end
     local direct = root:FindFirstChild(name, true)
@@ -2054,11 +2054,21 @@ local function loadGeneratorModules()
             GearInput = function(m) GearInputModule = m end,
             LockInput = function(m) LockInputModule = m end,
             ConnectInput = function(m) ConnectInputModule = m end,
+            TimingInput = function(m) ExtraInputModule = m end,
+            SequenceInput = function(m) ExtraInputModule = m end,
+            MemoryInput = function(m) ExtraInputModule = m end,
+            PatternInput = function(m) ExtraInputModule = m end,
+            ReactionInput = function(m) ExtraInputModule = m end,
+            RhythmInput = function(m) ExtraInputModule = m end,
         }
         for _, desc in ipairs(MinigameFolder:GetDescendants()) do
             if desc:IsA("ModuleScript") and map[desc.Name] then
                 local okm, m = pcall(require, desc)
-                if okm and m then map[desc.Name](m) end
+                if okm and m then
+                    local handler = map[desc.Name]
+                    if handler then handler(m)
+                    elseif desc.Name:match("Input$") then ExtraInputModule = m end
+                end
             end
         end
         -- explicit paths as fallback
@@ -2396,6 +2406,46 @@ function installMinigameHooks()
         return object
     end
 
+    -- Fifth minigame family: newer builds have used timing/sequence-style
+    -- input modules. It is optional so the four known solvers still install.
+    if type(ExtraInputModule) == "table" and type(ExtraInputModule.new) == "function" then
+        local oldExtraNew = ExtraInputModule.new
+        ExtraInputModule.new = function(...)
+            local object = oldExtraNew(...)
+            local args = {...}
+            local callbacks = nil
+            for _, value in ipairs(args) do
+                if type(value) == "table" and (type(value.OnPress) == "function" or type(value.OnTurn) == "function" or type(value.OnConfirm) == "function") then
+                    callbacks = value
+                    break
+                end
+            end
+            local token = MinigameSolver.Generation
+            task.spawn(function()
+                if not waitForSolver(object) then return end
+                local deadline = os.clock() + 20
+                while stillSolving(token, object) and os.clock() < deadline do
+                    if callbacks then
+                        local action = callbacks.OnPress or callbacks.OnConfirm
+                        if type(action) == "function" then
+                            pcall(action)
+                            task.wait(math.max(0.08, solverDelay()))
+                            break
+                        elseif type(callbacks.OnTurn) == "function" then
+                            pcall(callbacks.OnTurn, 90)
+                            task.wait(math.max(0.08, GenConfig.GearDelay or 0.03))
+                        else
+                            break
+                        end
+                    else
+                        break
+                    end
+                end
+            end)
+            return object
+        end
+    end
+
     MinigameSolver.Installed = true
     print("[FlexSaken] Minigame hooks installed")
 end
@@ -2503,16 +2553,46 @@ svc.Run.RenderStepped:Connect(function()
     end)
 end)
 
+-- Trigger the aim lock only for the four requested M1 ability names.
+-- The game's Network RemoteEvent reports ability use as ("UseActorAbility", data),
+-- with the ability identifier in data[1]. Keep the match exact so unrelated
+-- abilities do not unexpectedly rotate the character.
+local aimM1Abilities = {
+    ["slash"] = true,
+    ["punch"] = true,
+    ["stab"] = true,
+    ["carving slash"] = true,
+}
+
+local function aimReadAbilityName(raw)
+    if typeof(raw) == "buffer" then
+        local ok, value = pcall(buffer.tostring, raw)
+        if not ok then return nil end
+        raw = value
+    end
+    if typeof(raw) ~= "string" then return nil end
+    return raw:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+end
+
 task.spawn(function()
     pcall(function()
         local remote = hbGetRemote()
-        if not remote then warn("[v1prware] Aimbot: could not find RemoteEvent — aimbot trigger disabled"); return end
-        remote.OnClientEvent:Connect(function(...)
-            if not aim.on then return end
-            local a={...}; if typeof(a[1])~="string" then return end; local n=a[1]
-            if not (n:match("Ability") or n:match("[QER]") or n=="Slash" or n=="Dagger" or n=="Charge") then return end
-            if tick()-aim.lastFired<aim.cooldown then return end; aim.lastFired=tick()
-            if aimAmIKiller() then local t=aimNearest(); if t then aimLock(t) end end
+        if not remote then
+            warn("[v1prware] Aimbot: could not find RemoteEvent — M1 trigger unavailable")
+            return
+        end
+        remote.OnClientEvent:Connect(function(action, data)
+            if not aim.on or action ~= "UseActorAbility" then return end
+            if not aimAmIKiller() or typeof(data) ~= "table" then return end
+
+            local abilityName = aimReadAbilityName(data[1])
+            if not abilityName or not aimM1Abilities[abilityName] then return end
+            if tick() - aim.lastFired < aim.cooldown then return end
+
+            local target = aimNearest()
+            if not target then return end
+            aim.lastFired = tick()
+            aimLock(target)
         end)
     end)
 end)
@@ -2579,10 +2659,10 @@ secAutoM1:Toggle({
     Callback = function(on) pcall(function() autoM1.Enabled = on end) end
 })
 secAutoM1:Dropdown({
-    Title = "M1 Ability", Flag = "autoM1Ability", Values = { "Slash", "Punch", "Stab" }, Value = "Slash",
+    Title = "M1 Ability", Flag = "autoM1Ability", Values = { "Slash", "Punch", "Stab", "Carving Slash" }, Value = "Slash",
     Callback = function(value) pcall(function()
         if type(value) == "table" then value = value[1] end
-        if value == "Slash" or value == "Punch" or value == "Stab" then autoM1.Ability = value end
+        if value == "Slash" or value == "Punch" or value == "Stab" or value == "Carving Slash" then autoM1.Ability = value end
     end) end
 })
 secAutoM1:Slider({ Title = "M1 Range", Flag = "autoM1Range", Step = 1,
@@ -3148,6 +3228,7 @@ local esp = {
     showKillers = true,
     showSurvivors = true,
     showGenerators = true,
+    showGears = false,
     showItems = true,
     showStructures = true,
     maxDistance = 400,
@@ -3218,6 +3299,7 @@ local espColors = {
     killer = Color3.fromRGB(255, 50, 50),
     survivor = Color3.fromRGB(50, 255, 50),
     generator = Color3.fromRGB(255, 200, 50),
+    gear = Color3.fromRGB(190, 120, 255),
     item = Color3.fromRGB(50, 200, 255),
     structure = Color3.fromRGB(255, 150, 50),
 }
@@ -3227,15 +3309,27 @@ local genConns = {}
 
 local function readProg(obj)
     if not obj or not obj.Parent then return 0 end
-    local pv = obj:FindFirstChild("Progress")
-    if pv and (pv:IsA("NumberValue") or pv:IsA("IntValue")) then return pv.Value end
-    local av = obj:GetAttribute("Progress") or obj:GetAttribute("Charge")
-    if type(av) == "number" then return av end
-    return 0
+    local best = 0
+    local function consider(value)
+        value = tonumber(value)
+        if not value then return end
+        if value >= 0 and value <= 1 then value = value * 100 end
+        best = math.max(best, math.clamp(value, 0, 100))
+    end
+    for _, attribute in ipairs({ "Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress" }) do
+        consider(obj:GetAttribute(attribute))
+    end
+    local names = { Progress = true, GeneratorProgress = true, RepairProgress = true, CurrentProgress = true }
+    for _, descendant in ipairs(obj:GetDescendants()) do
+        if names[descendant.Name] and (descendant:IsA("NumberValue") or descendant:IsA("IntValue")) then
+            consider(descendant.Value)
+        end
+    end
+    return best
 end
 
 local function fmtGen(progress)
-    local pct = math.floor(progress)
+    local pct = math.floor(math.clamp(tonumber(progress) or 0, 0, 100) + 0.5)
     local col = (pct >= 100) and Color3.fromRGB(100, 255, 100) or Color3.fromRGB(255, 200, 50)
     return string.format("Generator | %d%%", pct), col
 end
@@ -3298,22 +3392,26 @@ local function watchGen(obj)
         genConns[obj] = nil
     end
     local conns = {}
-    local pv = obj:FindFirstChild("Progress")
-    if pv and (pv:IsA("NumberValue") or pv:IsA("IntValue")) then
-        table.insert(conns, pv:GetPropertyChangedSignal("Value"):Connect(function()
-            pcall(refreshGen, obj)
-        end))
-    end
-    table.insert(conns, obj.ChildAdded:Connect(function(c)
-        if c.Name == "Progress" and (c:IsA("NumberValue") or c:IsA("IntValue")) then
-            table.insert(conns, c:GetPropertyChangedSignal("Value"):Connect(function()
+    local progressNames = { Progress = true, GeneratorProgress = true, RepairProgress = true, CurrentProgress = true }
+    local function watchProgressValue(valueObject)
+        if valueObject and progressNames[valueObject.Name] and (valueObject:IsA("NumberValue") or valueObject:IsA("IntValue")) then
+            table.insert(conns, valueObject:GetPropertyChangedSignal("Value"):Connect(function()
                 pcall(refreshGen, obj)
             end))
+        end
+    end
+    watchProgressValue(obj:FindFirstChild("Progress"))
+    for _, descendant in ipairs(obj:GetDescendants()) do
+        if progressNames[descendant.Name] then watchProgressValue(descendant) end
+    end
+    table.insert(conns, obj.DescendantAdded:Connect(function(c)
+        if progressNames[c.Name] and (c:IsA("NumberValue") or c:IsA("IntValue")) then
+            watchProgressValue(c)
             pcall(refreshGen, obj)
         end
     end))
     table.insert(conns, obj.AttributeChanged:Connect(function(a)
-        if a == "Progress" or a == "Charge" then pcall(refreshGen, obj) end
+        if a == "Progress" or a == "Charge" or a == "GeneratorProgress" or a == "RepairProgress" or a == "CurrentProgress" then pcall(refreshGen, obj) end
     end))
     genConns[obj] = conns
     task.defer(function() pcall(refreshGen, obj) end)
@@ -3506,6 +3604,27 @@ local function stopLabels()
     end
 end
 
+local function isGearESPObject(obj)
+    if not obj or not (obj:IsA("Model") or obj:IsA("BasePart")) then return false end
+    local n = tostring(obj.Name):lower()
+    if n == "gear" or n:sub(1, 4) == "gear" or n:find("gear", 1, true) then
+        -- Ignore folders/UI-like containers and generator minigame module names.
+        if n:find("minigame", 1, true) or n:find("client", 1, true) then return false end
+        return true
+    end
+    return false
+end
+
+local function scanGearESP()
+    if not esp.enabled or not esp.showGears then return end
+    for _, obj in ipairs(svc.WS:GetDescendants()) do
+        if not esp.enabled or not esp.showGears then break end
+        if isGearESPObject(obj) and not esp.highlights[obj] then
+            pcall(addTarget, obj, espColors.gear, "Gear")
+        end
+    end
+end
+
 local function pollTeams()
     if not esp.enabled or not lp then return end
     local myChar = lp.Character
@@ -3642,6 +3761,18 @@ local function bindIngame()
             end)
         end))
     end
+    table.insert(esp.connections, svc.WS.DescendantAdded:Connect(function(o)
+        if not esp.enabled or not esp.showGears or not isGearESPObject(o) then return end
+        task.defer(function()
+            if esp.enabled and esp.showGears and o.Parent and not esp.highlights[o] then
+                pcall(addTarget, o, espColors.gear, "Gear")
+            end
+        end)
+    end))
+    table.insert(esp.connections, svc.WS.DescendantRemoving:Connect(function(o)
+        if not (esp.highlights[o] or esp.billboards[o]) then return end
+        task.delay(0.35, function() if not o.Parent then removeObj(o) end end)
+    end))
 end
 
 local function startESP()
@@ -3652,6 +3783,7 @@ local function startESP()
     pcall(hookItems)
     pcall(pollTeams)
     if esp.showItems then scanItems() end
+    if esp.showGears then task.defer(scanGearESP) end
     task.defer(function()
         if not esp.enabled then return end
         local ig = ingameFolder()
@@ -3902,6 +4034,9 @@ catSection:Toggle({ Title="Survivors", Type="Checkbox", Flag="espSurvivors", Def
 
 catSection:Toggle({ Title="Generators", Type="Checkbox", Flag="espGenerators", Default=esp.showGenerators,
     Callback=function(on) pcall(function() esp.showGenerators=on; if esp.enabled then startESP() end end) end })
+
+catSection:Toggle({ Title="Gear ESP", Type="Checkbox", Flag="espGears", Default=esp.showGears,
+    Callback=function(on) pcall(function() esp.showGears=on; if esp.enabled then startESP() end end) end })
 
 catSection:Toggle({ Title="Items", Type="Checkbox", Flag="espItems", Default=esp.showItems,
     Callback=function(on) pcall(function() esp.showItems=on; if esp.enabled then startESP() end end) end })
@@ -4292,6 +4427,81 @@ secLMSSurv:Toggle({
     end
 })
 
+-- Character-specific Last Man Standing ability automation.
+-- LMS is confirmed by exactly one living survivor and the local character being that survivor.
+do
+    local lmsAuto = {
+        Ghostburger = { Enabled = false, LastRound = false, LastFire = 0, Cooldown = 2.0 },
+        Clone = { Enabled = false, LastRound = false, LastFire = 0, Cooldown = 2.0 },
+        C00lgui = { Enabled = false, LastRound = false, LastFire = 0, Cooldown = 2.0 },
+    }
+
+    local function lmsCharacterName()
+        local ch = lp and lp.Character
+        if not ch then return "" end
+        return tostring(ch:GetAttribute("CharacterName") or ch:GetAttribute("ActorDisplayName") or ch.Name):gsub("^[!#]", ""):lower()
+    end
+
+    local function isLocalLastSurvivor()
+        local survivors = getTeamFolder("Survivors")
+        local character = lp and lp.Character
+        if not survivors or not character or character.Parent ~= survivors then return false end
+        local alive = 0
+        for _, model in ipairs(survivors:GetChildren()) do
+            if model:IsA("Model") then
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                if not hum or hum.Health > 0 then alive += 1 end
+            end
+        end
+        return alive == 1
+    end
+
+    local function useLMSAbility(abilityName)
+        local network = getNetwork()
+        if not network or type(network.FireServerConnection) ~= "function" then return false end
+        local ok = pcall(function()
+            network:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+        end)
+        return ok
+    end
+
+    task.spawn(function()
+        while true do
+            task.wait(0.12)
+            pcall(function()
+                local inLMS = isLocalLastSurvivor()
+                local charName = lmsCharacterName()
+                local allowed = {
+                    Ghostburger = charName == "noob",
+                    Clone = charName == "007n7",
+                    C00lgui = charName == "007n7",
+                }
+                for abilityName, state in pairs(lmsAuto) do
+                    if not inLMS then
+                        state.LastRound = false
+                    elseif state.Enabled and allowed[abilityName] then
+                        -- Fire once on entering LMS; retry only if the remote call failed.
+                        if not state.LastRound and os.clock() - state.LastFire >= state.Cooldown then
+                            if useLMSAbility(abilityName) then
+                                state.LastFire = os.clock()
+                                state.LastRound = true
+                            end
+                        end
+                    end
+                end
+            end)
+        end
+    end)
+
+    local secLMSAbilities = tabSurvivor:Section({ Title = "LMS Auto Abilities", Opened = true })
+    secLMSAbilities:Toggle({ Title = "Noob — Use Ghostburger in LMS", Type = "Checkbox", Flag = "lmsNoobGhostburger", Default = false,
+        Callback = function(on) lmsAuto.Ghostburger.Enabled = on; if not on then lmsAuto.Ghostburger.LastRound = false end end })
+    secLMSAbilities:Toggle({ Title = "007n7 — Use Clone in LMS", Type = "Checkbox", Flag = "lmsN7Clone", Default = false,
+        Callback = function(on) lmsAuto.Clone.Enabled = on; if not on then lmsAuto.Clone.LastRound = false end end })
+    secLMSAbilities:Toggle({ Title = "007n7 — Use C00lgui in LMS", Type = "Checkbox", Flag = "lmsN7C00lgui", Default = false,
+        Callback = function(on) lmsAuto.C00lgui.Enabled = on; if not on then lmsAuto.C00lgui.LastRound = false end end })
+end
+
 -- Infinite Backpack Stack
 local secBackpack = tabSurvivor:Section({ Title = "Infinite Backpack Stack", Opened = true })
 
@@ -4633,18 +4843,69 @@ secSixer:Toggle({
 })
 
 local secX4 = tabKillerExtra:Section({ Title = "1x1x1x1 Aimbot", Opened = true })
-secX4:Toggle({
-    Title = "Enable 1x1x1x1 Aimbot", Type = "Checkbox", Flag = "killerX4", Default = false,
-    Callback = function(on) pcall(function() if type(X4Aimbot)=="table" and X4Aimbot.config then X4Aimbot.config.Enabled=on end end) end
-})
-secX4:Toggle({
-    Title = "Mass Infection Aimbot", Type = "Checkbox", Flag = "killerX4Mass", Default = true,
-    Callback = function(on) pcall(function() if type(X4Aimbot)=="table" and X4Aimbot.config and X4Aimbot.config.Abilities then X4Aimbot.config.Abilities.MassInfection.Enabled=on end end) end
-})
-secX4:Toggle({
-    Title = "Entanglement Aimbot", Type = "Checkbox", Flag = "killerX4Ent", Default = true,
-    Callback = function(on) pcall(function() if type(X4Aimbot)=="table" and X4Aimbot.config and X4Aimbot.config.Abilities then X4Aimbot.config.Abilities.Entanglement.Enabled=on end end) end
-})
+local X4Aim = { Enabled = false, MassInfection = true, Entanglement = true, Range = 180, LockTime = 0.65, Last = 0 }
+local function X4NearestSurvivor()
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local folder = workspace:FindFirstChild("Players")
+    local survivors = folder and folder:FindFirstChild("Survivors")
+    if not root or not survivors then return nil end
+    local best, bestDistance = nil, X4Aim.Range
+    for _, model in ipairs(survivors:GetChildren()) do
+        if model:IsA("Model") and model ~= char then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            local targetRoot = model:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and targetRoot then
+                local distance = (targetRoot.Position - root.Position).Magnitude
+                if distance < bestDistance then best, bestDistance = targetRoot, distance end
+            end
+        end
+    end
+    return best
+end
+local function X4LockNearest()
+    if not X4Aim.Enabled then return end
+    local target = X4NearestSurvivor()
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not target or not root then return end
+    local started = os.clock()
+    while X4Aim.Enabled and target.Parent and root.Parent and os.clock() - started < X4Aim.LockTime do
+        local point = target.Position
+        local flat = Vector3.new(point.X, root.Position.Y, point.Z)
+        if (flat - root.Position).Magnitude > 0.05 then
+            root.CFrame = CFrame.lookAt(root.Position, flat)
+        end
+        local camera = workspace.CurrentCamera
+        if camera then camera.CFrame = CFrame.lookAt(camera.CFrame.Position, point) end
+        svc.Run.RenderStepped:Wait()
+    end
+end
+local X4RemoteConn
+local function X4BindRemote()
+    if X4RemoteConn then X4RemoteConn:Disconnect(); X4RemoteConn = nil end
+    local remote = hbGetRemote()
+    if not remote then return end
+    X4RemoteConn = remote.OnClientEvent:Connect(function(action, data)
+        if not X4Aim.Enabled or action ~= "UseActorAbility" or type(data) ~= "table" then return end
+        local rawAbility = data[1]
+        local ability = typeof(rawAbility) == "buffer" and buffer.tostring(rawAbility) or tostring(rawAbility or "")
+        ability = ability:gsub('"', ""):gsub("%z", "")
+        if (ability == "MassInfection" and X4Aim.MassInfection) or (ability == "Entanglement" and X4Aim.Entanglement) then
+            if os.clock() - X4Aim.Last < 0.12 then return end
+            X4Aim.Last = os.clock()
+            task.spawn(X4LockNearest)
+        end
+    end)
+end
+secX4:Toggle({ Title = "Enable 1x1x1x1 Aimbot", Type = "Checkbox", Flag = "killerX4", Default = false,
+    Callback = function(on) X4Aim.Enabled = on; if on then X4BindRemote() elseif X4RemoteConn then X4RemoteConn:Disconnect(); X4RemoteConn = nil end end })
+secX4:Toggle({ Title = "Mass Infection Aimbot", Type = "Checkbox", Flag = "killerX4Mass", Default = true,
+    Callback = function(on) X4Aim.MassInfection = on end })
+secX4:Toggle({ Title = "Entanglement Aimbot", Type = "Checkbox", Flag = "killerX4Ent", Default = true,
+    Callback = function(on) X4Aim.Entanglement = on end })
+secX4:Slider({ Title = "Aimbot Range", Flag = "killerX4Range", Step = 5, Value = { Min = 20, Max = 300, Default = X4Aim.Range },
+    Callback = function(v) X4Aim.Range = v end })
 
 local secAzureK = tabKillerExtra:Section({ Title = "Azure QTE (Killer)", Opened = true })
 secAzureK:Toggle({
@@ -6386,6 +6647,123 @@ Handle007n7NPC = function()
         end
     else for _, m in ipairs(Lighting:GetChildren()) do if m.Name:lower() == "007n7" then m.Parent = InGame end end end
 end
+
+-- 007n7 automatic clone: the supplied sound-ID list is the trigger set.
+do
+    local CloneAuto = { Enabled = false, Range = 45, Cooldown = 1.25, Last = 0, Seen = setmetatable({}, { __mode = "k" }) }
+    local CloneSoundIds = {
+        100600301396617,101199185291628,101553872555606,101698569375359,104910828105172,
+        105204810054381,105207247877248,105516183226360,105840448036441,106836941416453,
+        107345261604889,107401225947000,108360420637223,108610718831698,108651070773439,
+        108907358619313,109348678063422,109570290393196,111295935549452,112809109188560,
+        113413858159336,114481520550129,115026634746636,115343460993527,115678417928765,
+        116468089135195,116581754553533,117173212095661,117231507259853,118562842802948,
+        119583605486352,119664480754070,119942598489800,120749612844426,121853342688333,
+        121954639447247,12222208,12222216,122398404613193,123835423223220,123923371062204,
+        124234993291213,124903763333174,125213046326879,126469686116453,127557531826290,
+        128195973631079,128367348686124,128856426573270,131123355704017,132160759837000,
+        132581672170205,133709029886490,134720314512566,135256560060972,135319730390518,
+        136323728355613,137809737339569,138047522440301,139996647355899,140242176732868,
+        18511965048,70626755789950,70739368096233,71805956520207,72085713525541,
+        73662192846371,74809026448465,74842815979546,75330693422988,77649238882198,
+        79391273191671,79612713897495,79980897195554,80516583309685,82221759983649,
+        82843272472677,84307400688050,85853080745515,86174610237192,86506028049034,
+        88589682639517,89004992452376,92869747208256,93299090238530,94273783714662,
+        94317217837143,94632255644411,95079963655241,95863147467940,96117920303138,
+        96594507550917,98111231282218,98675142200448,98733709078792,98742773509325,
+        98866992038428,99215225043220,99856718263455,99918466107008
+    }
+    local CloneLookup = {}
+    for _, id in ipairs(CloneSoundIds) do CloneLookup[tostring(id)] = true end
+
+    local function cloneSoundPosition(sound)
+        local parent = sound and sound.Parent
+        while parent and parent ~= workspace do
+            if parent:IsA("BasePart") then return parent.Position end
+            if parent:IsA("Model") then
+                local root = parent:FindFirstChild("HumanoidRootPart") or parent.PrimaryPart
+                if root then return root.Position end
+            end
+            parent = parent.Parent
+        end
+        return nil
+    end
+
+    local function invokeCloneAbility()
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        if pg then
+            for _, gui in ipairs(pg:GetDescendants()) do
+                if gui:IsA("GuiButton") then
+                    local text = tostring(gui.Name .. " " .. (gui:IsA("TextButton") and gui.Text or "")):lower()
+                    if text:find("clone", 1, true) then
+                        if type(firesignal) == "function" then
+                            pcall(firesignal, gui.Activated)
+                            pcall(firesignal, gui.MouseButton1Click)
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        -- Some executor environments expose VirtualInputManager; use the key
+        -- displayed on the Clone button when one is present.
+        local vim
+        pcall(function() vim = game:GetService("VirtualInputManager") end)
+        if pg and vim then
+            for _, gui in ipairs(pg:GetDescendants()) do
+                if gui:IsA("GuiObject") and tostring(gui.Name):lower():find("clone", 1, true) then
+                    local key
+                    for _, child in ipairs(gui:GetDescendants()) do
+                        if child:IsA("TextLabel") then
+                            local candidate = child.Text:match("^%s*([QERF])%s*$")
+                            if candidate then key = candidate; break end
+                        end
+                    end
+                    if key then
+                        local enumKey = Enum.KeyCode[key]
+                        if enumKey then
+                            pcall(function() vim:SendKeyEvent(true, enumKey, false, game); task.wait(0.04); vim:SendKeyEvent(false, enumKey, false, game) end)
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function checkCloneSound(sound)
+        if not CloneAuto.Enabled or not sound or not sound:IsA("Sound") or CloneAuto.Seen[sound] then return end
+        local id = tostring(sound.SoundId or ""):match("(%d+)")
+        if not id or not CloneLookup[id] then return end
+        CloneAuto.Seen[sound] = true
+        local function attempt()
+            if not CloneAuto.Enabled or not sound.Parent then return end
+            local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            local sourcePos = cloneSoundPosition(sound)
+            if not myRoot or not sourcePos or (sourcePos - myRoot.Position).Magnitude > CloneAuto.Range then return end
+            if os.clock() - CloneAuto.Last < CloneAuto.Cooldown then return end
+            CloneAuto.Last = os.clock()
+            invokeCloneAbility()
+        end
+        if sound.IsPlaying then task.spawn(attempt) end
+        sound:GetPropertyChangedSignal("Playing"):Connect(function() if sound.IsPlaying then task.spawn(attempt) end end)
+    end
+
+    local function scanCloneSounds(root)
+        for _, obj in ipairs(root:GetDescendants()) do if obj:IsA("Sound") then checkCloneSound(obj) end end
+    end
+    scanCloneSounds(workspace)
+    workspace.DescendantAdded:Connect(function(obj) if obj:IsA("Sound") then task.defer(checkCloneSound, obj) end end)
+
+    local tabClone = win:Tab({ Title = "007n7", Icon = "copy" })
+    local secClone = tabClone:Section({ Title = "007n7 Auto Clone", Opened = true })
+    secClone:Toggle({ Title = "Auto Clone on Sound IDs", Type = "Checkbox", Flag = "auto007Clone", Default = false,
+        Callback = function(on) CloneAuto.Enabled = on; if on then scanCloneSounds(workspace) end end })
+    secClone:Slider({ Title = "Clone Trigger Range", Flag = "auto007CloneRange", Step = 1, Value = { Min = 5, Max = 150, Default = CloneAuto.Range },
+        Callback = function(v) CloneAuto.Range = v end })
+end
+
 task.spawn(function()
     for _ = 1, 40 do
         RefreshFolders()
@@ -6773,6 +7151,13 @@ do
         AutoStandStuds  = 6,
         AutoRunStuds    = 4,
         DashstabEnabled = false,
+        DaggerBackstab  = true,
+        DaggerRange     = 80,
+        DaggerBackstabActive = false,
+        DaggerCF        = nil,
+        CrouchHeld      = false,
+        DaggerTimestamp = 0,
+        DashTweenCF     = nil,
         DsStartDelay    = 0.1,
         Running         = false,
         Doitmate        = false,
@@ -6827,6 +7212,40 @@ do
         return (h1.Position - h2.Position).Magnitude <= range
     end
 
+    local UserInputService = game:GetService("UserInputService")
+    UserInputService.InputBegan:Connect(function(input, processed)
+        if processed then return end
+        if input.KeyCode == Enum.KeyCode.C or input.KeyCode == Enum.KeyCode.LeftControl then BS.CrouchHeld = true end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.KeyCode == Enum.KeyCode.C or input.KeyCode == Enum.KeyCode.LeftControl then BS.CrouchHeld = false end
+    end)
+
+    local function BS_StartDaggerBackstab()
+        if not BS.DaggerBackstab or BS.DaggerBackstabActive then return end
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local killer = BS_GetFirstKiller()
+        local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
+        if not char or not hrp or not kHrp or (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
+        BS.DaggerBackstabActive = true
+        local query = char:FindFirstChild("QueryHitbox", true)
+        local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
+        local started = os.clock()
+        while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
+            local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+            local velocity = kHrp.AssemblyLinearVelocity
+            local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+            local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
+            BS.DaggerCF = behind
+            if query and query.Parent then query.CFrame = behind end
+            RunService.Heartbeat:Wait()
+        end
+        if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
+        BS.DaggerCF = nil
+        BS.DaggerBackstabActive = false
+    end
+
     local function BS_RunPlaceSequence()
         if not BS.Enabled or BS.Running then return end
         BS.Running = true
@@ -6863,27 +7282,71 @@ do
         local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
         task.wait(BS.DsStartDelay)
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not char or not char.Parent or not hrp then BS.Running = false; return end
-        local place = Instance.new("Part")
-        place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 1
-        place.CanCollide = false; place.Anchored = true; place.Parent = char
+        local killer = BS_GetFirstKiller()
+        local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
+        if not char or not char.Parent or not hrp or not kHrp then
+            BS.Running = false
+            return
+        end
+
+        local TweenService = game:GetService("TweenService")
         local oldPP = char.PrimaryPart
         local oldSpeed = BS.Speed and BS.Speed.Value or 16
-        if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
-        local st = os.clock()
-        while os.clock() - st < BS.Duration do
-            if not char.Parent or not place.Parent or not BS.DashstabEnabled then break end
-            if BS.Speed then BS.Speed.Value = 0 end
-            BS.Doitmate = true
-            RunService.PreRender:Wait()
+        local duration = math.max(0.12, tonumber(BS.Duration) or 0.28)
+        local half = duration * 0.5
+        local startPos = hrp.Position
+        local toKiller = Vector3.new(kHrp.Position.X - startPos.X, 0, kHrp.Position.Z - startPos.Z)
+        if toKiller.Magnitude < 0.01 then
+            BS.Running = false
+            return
         end
-        if BS.Speed then BS.Speed.Value = oldSpeed end
+
+        -- First leg: 90 degrees away from the killer's approach line.
+        -- Second leg: continue around the killer to the 270-degree rear point.
+        local toward = toKiller.Unit
+        local sideSign = ((startPos - kHrp.Position):Dot(kHrp.CFrame.RightVector) >= 0) and 1 or -1
+        local side = kHrp.CFrame.RightVector * sideSign
+        local sidePoint = Vector3.new(startPos.X, kHrp.Position.Y, startPos.Z) + side * math.max(2, BS.BehindStuds)
+        local predictedKiller = kHrp.CFrame + Vector3.new(kHrp.AssemblyLinearVelocity.X, 0, kHrp.AssemblyLinearVelocity.Z) * math.clamp(BS_GetPing() / 1000, 0, 0.18)
+        local backPoint = (predictedKiller * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))).Position
+
+        if BS.Speed then BS.Speed.Value = 0 end
+        BS.Doitmate = true
+        local function tweenTo(position, time)
+            if not (hrp and hrp.Parent and char.Parent and BS.DashstabEnabled) then return false end
+            local look = Vector3.new(kHrp.Position.X, position.Y, kHrp.Position.Z)
+            local goal = CFrame.lookAt(position, look)
+            local startCF = hrp.CFrame
+            local startedAt = os.clock()
+            local duration = math.max(0.04, time)
+            local tween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = goal })
+            BS.DashTweenCF = startCF
+            local pathConn = RunService.Heartbeat:Connect(function()
+                local alpha = math.clamp((os.clock() - startedAt) / duration, 0, 1)
+                BS.DashTweenCF = startCF:Lerp(goal, alpha)
+            end)
+            tween:Play()
+            local completed = false
+            local connection
+            connection = tween.Completed:Connect(function() completed = true; if connection then connection:Disconnect() end end)
+            local timeout = os.clock() + time + 0.2
+            while not completed and os.clock() < timeout and BS.DashstabEnabled and char.Parent do
+                RunService.Heartbeat:Wait()
+            end
+            pcall(function() tween:Cancel() end)
+            if connection then connection:Disconnect() end
+            if pathConn then pathConn:Disconnect() end
+            BS.DashTweenCF = nil
+            return completed or (hrp.Position - position).Magnitude < 2
+        end
+
+        tweenTo(sidePoint, half)
+        if BS.DashstabEnabled and char.Parent then
+            tweenTo(backPoint, half)
+        end
+
         BS.Doitmate = false
-        if BS.MoreDirect then
-            BS.MoreDirectRN = true; task.wait(0.001); BS.MoreDirectEnd = true
-            BS.MoreDirectRN = false; task.wait(0.001); BS.MoreDirectEnd = false
-        end
-        if place and place.Parent then place:Destroy() end
+        if BS.Speed then BS.Speed.Value = oldSpeed end
         if char and char.Parent then char.PrimaryPart = oldPP end
         BS.Running = false
     end
@@ -6912,7 +7375,11 @@ do
                             local tCF  = predicted * CFrame.new(0, 0, behindDistance)
                             local tDir = hrp.CFrame * CFrame.new(0, -90000, 0)
                             local tEnd = hrp.CFrame
-                            if BS.MoreDirectRN then
+                            if BS.DaggerBackstabActive and BS.DaggerCF then
+                                args[1] = CharRep.Serialize(BS.DaggerCF, hrp.AssemblyLinearVelocity)
+                            elseif BS.DashTweenCF and BS.Doitmate then
+                                args[1] = CharRep.Serialize(BS.DashTweenCF, hrp.AssemblyLinearVelocity)
+                            elseif BS.MoreDirectRN then
                                 args[1] = CharRep.Serialize(tDir, hrp.AssemblyLinearVelocity)
                             elseif BS.MoreDirectEnd then
                                 args[1] = CharRep.Serialize(tEnd, hrp.AssemblyLinearVelocity)
@@ -6926,6 +7393,29 @@ do
             end)
         end
     end)
+
+    -- Ability event watcher: every Dagger cast snaps the query/collision hitbox
+    -- behind the nearest killer; crouch + Dagger arms the Dashstab animation path.
+    local BSAbilityRemote = hbGetRemote()
+    if BSAbilityRemote then
+        BSAbilityRemote.OnClientEvent:Connect(function(action, data)
+            if action ~= "UseActorAbility" or type(data) ~= "table" then return end
+            local rawAbility = data[1]
+            local ability = typeof(rawAbility) == "buffer" and buffer.tostring(rawAbility) or tostring(rawAbility or "")
+            ability = ability:gsub('"', ""):gsub("%z", "")
+            if ability == "Dagger" then
+                BS.DaggerTimestamp = os.clock()
+                task.spawn(BS_StartDaggerBackstab)
+                if BS.DashstabEnabled and BS.CrouchHeld then
+                    task.delay(math.max(0.03, BS.DsStartDelay), function()
+                        if BS.DashstabEnabled and BS.CrouchHeld and os.clock() - BS.DaggerTimestamp < 0.9 then
+                            task.spawn(BS_RunDashstabSequence)
+                        end
+                    end)
+                end
+            end
+        end)
+    end
 
     -- Animation hook per character
     local function BS_HookChar(character)
@@ -6945,7 +7435,7 @@ do
                     if not BS_CheckDist(hrp, kHrp, BS.DistCheckStuds) then return end
                 end
                 task.spawn(BS_RunPlaceSequence)
-            elseif (id == BS.DashstabAnimId or id == "107640065977686") and BS.DashstabEnabled then
+            elseif (id == BS.DashstabAnimId or id == "107640065977686") and BS.DashstabEnabled and BS.CrouchHeld and (os.clock() - BS.DaggerTimestamp) <= 0.9 then
                 if BS.DistCheck then
                     local hrp  = character:FindFirstChild("HumanoidRootPart")
                     local kHrp = killer:FindFirstChild("HumanoidRootPart")
@@ -7072,7 +7562,9 @@ do
     Sld(sBS, "BS_AutoRun",     "Auto Studs Run",           1,    15,   3.4,  0.1,  function(v) BS.AutoRunStuds  = v end)
     Tog(sBS, "BS_DetectPing",  "Also Detect Ping",         false, function(v) BS.DetectPing  = v end)
     Tog(sBS, "BS_MoreDirect",  "More Direct",              false, function(v) BS.MoreDirect  = v end)
-    Tog(sBS, "BS_Dashstab",    "Dashstab",                 false, function(v) BS.DashstabEnabled = v end)
+    Tog(sBS, "BS_DaggerBackstab", "Dagger Backstab Hitbox", true, function(v) BS.DaggerBackstab = v end)
+    Sld(sBS, "BS_DaggerRange", "Dagger Backstab Range", 5, 150, BS.DaggerRange, 1, function(v) BS.DaggerRange = v end)
+    Tog(sBS, "BS_Dashstab",    "Dashstab (Crouch + Dagger)", false, function(v) BS.DashstabEnabled = v end)
     Sld(sBS, "BS_DsDelay",     "Dashstab Start Delay (s)", 0,    1,    0.1,  0.01, function(v) BS.DsStartDelay  = v end)
 
     local sPA = tabTwoTime:Section({ Title = "Punch Aimbot", Opened = true })
