@@ -3214,6 +3214,31 @@ shared.aimUnlock = aimUnlock
 shared.absStart = absStart
 shared.absStop = absStop
 
+
+-- Auto Raging Pace (sound-triggered)
+local secRagingPace = tabKiller:Section({ Title = "Auto Raging Pace", Opened = true })
+secRagingPace:Toggle({
+    Title = "Auto Raging Pace on Sounds", Type = "Checkbox", Flag = "autoRagingPace", Default = false,
+    Callback = function(on)
+        pcall(function()
+            local RP = shared.RPAuto
+            if not RP then return end
+            RP.Enabled = on
+            if on and shared.scanRPSounds then shared.scanRPSounds(workspace) end
+        end)
+    end
+})
+secRagingPace:Slider({
+    Title = "Trigger Range", Flag = "autoRagingPaceRange", Step = 1,
+    Value = { Min = 5, Max = 150, Default = 60 },
+    Callback = function(v) pcall(function() if shared.RPAuto then shared.RPAuto.Range = v end end) end
+})
+secRagingPace:Slider({
+    Title = "Cooldown (s)", Flag = "autoRagingPaceCD", Step = 0.05,
+    Value = { Min = 0.2, Max = 5, Default = 1.0 },
+    Callback = function(v) pcall(function() if shared.RPAuto then shared.RPAuto.Cooldown = v end end) end
+})
+
 end -- tabKiller
 do -- tabESP
 local tabESP = win:Tab({ Title = "ESP", Icon = "eye" })
@@ -4873,6 +4898,27 @@ local secJohn = tabKillerExtra:Section({ Title = "John Doe", Opened = true })
 secJohn:Toggle({
     Title = "Corrupt Energy Aimbot", Type = "Checkbox", Flag = "killerJDSpike", Default = false,
     Callback = function(on) pcall(function() if type(State)=="table" then State.JDSpikeAimbot=on end end) end
+})
+secJohn:Toggle({
+    Title = "Auto 404 Error on Sounds", Type = "Checkbox", Flag = "auto404Error", Default = false,
+    Callback = function(on)
+        pcall(function()
+            local A = shared.Error404Auto
+            if not A then return end
+            A.Enabled = on
+            if on and shared.scan404Sounds then shared.scan404Sounds(workspace) end
+        end)
+    end
+})
+secJohn:Slider({
+    Title = "404 Trigger Range", Flag = "auto404ErrorRange", Step = 1,
+    Value = { Min = 5, Max = 150, Default = 60 },
+    Callback = function(v) pcall(function() if shared.Error404Auto then shared.Error404Auto.Range = v end end) end
+})
+secJohn:Slider({
+    Title = "404 Cooldown (s)", Flag = "auto404ErrorCD", Step = 0.05,
+    Value = { Min = 0.2, Max = 5, Default = 1.0 },
+    Callback = function(v) pcall(function() if shared.Error404Auto then shared.Error404Auto.Cooldown = v end end) end
 })
 
 local secSixer = tabKillerExtra:Section({ Title = "Sixer", Opened = true })
@@ -6831,6 +6877,312 @@ do
             end
         end })
 end
+
+-- Shedletsky / Raging Pace: fire ability when trigger sounds play nearby
+do
+    local RPAuto = { Enabled = false, Range = 60, Cooldown = 1.0, Last = 0, Watched = setmetatable({}, { __mode = "k" }) }
+    -- User-supplied sound IDs (numeric only; rbxassetid:// stripped at match time)
+    local RPSoundLookup = {
+        ["12222208"] = true,
+        ["134932463887703"] = true,
+        ["121120408563206"] = true,
+        ["87259391926321"] = true,
+        ["99100240941590"] = true,
+        ["72685103823181"] = true,
+        ["81905101227053"] = true,
+        ["113936304594883"] = true,
+        ["140703210927645"] = true,
+        ["136007065400978"] = true,
+        ["129843313690921"] = true,
+        ["86709774283672"] = true,
+        ["108807732150251"] = true,
+        ["138040001965654"] = true,
+        ["86096387000557"] = true,
+        ["119850211147676"] = true,
+        ["131696603025265"] = true,
+        ["119462383658044"] = true,
+        ["116618003477002"] = true,
+        ["133491532453922"] = true,
+        ["76649505662612"] = true,
+        ["71190646367497"] = true,
+        ["72182155407310"] = true,
+        ["82605295530067"] = true,
+        ["138407964761603"] = true,
+        ["133292581373127"] = true,
+        ["116427323741607"] = true,
+        ["90970641235403"] = true,
+        ["87716278630738"] = true,
+        ["82036084568393"] = true,
+        ["138936949998619"] = true,
+        ["78440860685556"] = true,
+        ["123825742002486"] = true,
+        ["125854302746190"] = true,
+        ["132298811847315"] = true,
+        ["135209101640984"] = true,
+        ["18568553101"] = true,
+        ["423041300"] = true,
+        ["423041325"] = true,
+        ["423041356"] = true,
+        ["81114852524420"] = true,
+        ["82772022662025"] = true,
+        ["108911997126897"] = true,
+        ["117216912143451"] = true,
+        ["82137285150006"] = true,
+        ["102808968188291"] = true,
+        ["116616310968045"] = true,
+        ["117828699507982"] = true,
+    }
+
+    local function rpSoundPosition(sound)
+        local parent = sound and sound.Parent
+        while parent and parent ~= workspace do
+            if parent:IsA("BasePart") then return parent.Position end
+            if parent:IsA("Model") then
+                local root = parent:FindFirstChild("HumanoidRootPart") or parent.PrimaryPart
+                if root then return root.Position end
+            end
+            parent = parent.Parent
+        end
+        return nil
+    end
+
+    local function invokeRagingPace()
+        local names = { "RagingPace", "Raging Pace", "Raging_Pace", "RagePace", "Rage" }
+        local network = getNetwork()
+        if network and type(network.FireServerConnection) == "function" then
+            for _, name in ipairs(names) do
+                local ok = pcall(function()
+                    return network:FireServerConnection("UseActorAbility", "REMOTE_EVENT", name)
+                end)
+                if ok then return true end
+            end
+        end
+
+        local remote = hbGetRemote()
+        if remote and remote:IsA("RemoteEvent") then
+            for _, name in ipairs(names) do
+                local ok = pcall(function()
+                    remote:FireServer("UseActorAbility", { name })
+                end)
+                if ok then return true end
+            end
+        end
+
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        if pg then
+            for _, gui in ipairs(pg:GetDescendants()) do
+                if gui:IsA("GuiButton") then
+                    local text = tostring(gui.Name .. " " .. (gui:IsA("TextButton") and gui.Text or "")):lower()
+                    if (text:find("raging", 1, true) or text:find("rage", 1, true)) and type(getconnections) == "function" then
+                        for _, sig in ipairs({ gui.MouseButton1Down, gui.MouseButton1Click, gui.Activated }) do
+                            for _, c in ipairs(getconnections(sig)) do
+                                local fired = pcall(c.Fire, c)
+                                if fired then return true end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function checkRPSound(sound)
+        if not sound or not sound:IsA("Sound") or RPAuto.Watched[sound] then return end
+        RPAuto.Watched[sound] = true
+
+        local function attempt()
+            if not RPAuto.Enabled or not sound.Parent or not sound.IsPlaying then return end
+            local id = tostring(sound.SoundId or ""):match("(%d+)")
+            if not id or not RPSoundLookup[id] then return end
+
+            local character = lp.Character
+            local myRoot = character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart)
+            local sourcePos = rpSoundPosition(sound)
+            if not myRoot or not sourcePos or (sourcePos - myRoot.Position).Magnitude > RPAuto.Range then return end
+            if os.clock() - RPAuto.Last < RPAuto.Cooldown then return end
+
+            if invokeRagingPace() then
+                RPAuto.Last = os.clock()
+            end
+        end
+
+        sound:GetPropertyChangedSignal("SoundId"):Connect(function()
+            if sound.IsPlaying then task.spawn(attempt) end
+        end)
+        sound:GetPropertyChangedSignal("Playing"):Connect(function()
+            if sound.IsPlaying then task.spawn(attempt) end
+        end)
+        if sound.IsPlaying then task.spawn(attempt) end
+    end
+
+    local function scanRPSounds(root)
+        if not root then return end
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("Sound") then checkRPSound(obj) end
+        end
+    end
+    scanRPSounds(workspace)
+    workspace.DescendantAdded:Connect(function(obj)
+        if obj:IsA("Sound") then task.defer(checkRPSound, obj) end
+    end)
+
+    shared.RPAuto = RPAuto
+    shared.scanRPSounds = scanRPSounds
+end
+
+-- John Doe / 404 Error: fire ability when trigger sounds play nearby
+do
+    local E404 = { Enabled = false, Range = 60, Cooldown = 1.0, Last = 0, Watched = setmetatable({}, { __mode = "k" }) }
+    local E404Lookup = {
+        ["12222208"] = true,
+        ["134932463887703"] = true,
+        ["121120408563206"] = true,
+        ["87259391926321"] = true,
+        ["99100240941590"] = true,
+        ["72685103823181"] = true,
+        ["81905101227053"] = true,
+        ["113936304594883"] = true,
+        ["140703210927645"] = true,
+        ["136007065400978"] = true,
+        ["129843313690921"] = true,
+        ["86709774283672"] = true,
+        ["108807732150251"] = true,
+        ["138040001965654"] = true,
+        ["86096387000557"] = true,
+        ["119850211147676"] = true,
+        ["131696603025265"] = true,
+        ["119462383658044"] = true,
+        ["116618003477002"] = true,
+        ["133491532453922"] = true,
+        ["76649505662612"] = true,
+        ["71190646367497"] = true,
+        ["72182155407310"] = true,
+        ["82605295530067"] = true,
+        ["138407964761603"] = true,
+        ["133292581373127"] = true,
+        ["116427323741607"] = true,
+        ["90970641235403"] = true,
+        ["87716278630738"] = true,
+        ["82036084568393"] = true,
+        ["138936949998619"] = true,
+        ["78440860685556"] = true,
+        ["123825742002486"] = true,
+        ["125854302746190"] = true,
+        ["132298811847315"] = true,
+        ["135209101640984"] = true,
+        ["18568553101"] = true,
+        ["423041300"] = true,
+        ["423041325"] = true,
+        ["423041356"] = true,
+        ["81114852524420"] = true,
+        ["82772022662025"] = true,
+        ["108911997126897"] = true,
+        ["117216912143451"] = true,
+        ["82137285150006"] = true,
+        ["102808968188291"] = true,
+        ["116616310968045"] = true,
+        ["117828699507982"] = true,
+    }
+
+    local function e404SoundPosition(sound)
+        local parent = sound and sound.Parent
+        while parent and parent ~= workspace do
+            if parent:IsA("BasePart") then return parent.Position end
+            if parent:IsA("Model") then
+                local root = parent:FindFirstChild("HumanoidRootPart") or parent.PrimaryPart
+                if root then return root.Position end
+            end
+            parent = parent.Parent
+        end
+        return nil
+    end
+
+    local function invoke404Error()
+        local names = { "404Error", "404 Error", "404_Error", "Error404", "404", "FourOhFour" }
+        local network = getNetwork()
+        if network and type(network.FireServerConnection) == "function" then
+            for _, name in ipairs(names) do
+                local ok = pcall(function()
+                    return network:FireServerConnection("UseActorAbility", "REMOTE_EVENT", name)
+                end)
+                if ok then return true end
+            end
+        end
+
+        local remote = hbGetRemote()
+        if remote and remote:IsA("RemoteEvent") then
+            for _, name in ipairs(names) do
+                local ok = pcall(function()
+                    remote:FireServer("UseActorAbility", { name })
+                end)
+                if ok then return true end
+            end
+        end
+
+        local pg = lp:FindFirstChildOfClass("PlayerGui")
+        if pg then
+            for _, gui in ipairs(pg:GetDescendants()) do
+                if gui:IsA("GuiButton") then
+                    local text = tostring(gui.Name .. " " .. (gui:IsA("TextButton") and gui.Text or "")):lower()
+                    if (text:find("404", 1, true) or text:find("error", 1, true)) and type(getconnections) == "function" then
+                        for _, sig in ipairs({ gui.MouseButton1Down, gui.MouseButton1Click, gui.Activated }) do
+                            for _, c in ipairs(getconnections(sig)) do
+                                local fired = pcall(c.Fire, c)
+                                if fired then return true end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function check404Sound(sound)
+        if not sound or not sound:IsA("Sound") or E404.Watched[sound] then return end
+        E404.Watched[sound] = true
+
+        local function attempt()
+            if not E404.Enabled or not sound.Parent or not sound.IsPlaying then return end
+            local id = tostring(sound.SoundId or ""):match("(%d+)")
+            if not id or not E404Lookup[id] then return end
+
+            local character = lp.Character
+            local myRoot = character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart)
+            local sourcePos = e404SoundPosition(sound)
+            if not myRoot or not sourcePos or (sourcePos - myRoot.Position).Magnitude > E404.Range then return end
+            if os.clock() - E404.Last < E404.Cooldown then return end
+
+            if invoke404Error() then
+                E404.Last = os.clock()
+            end
+        end
+
+        sound:GetPropertyChangedSignal("SoundId"):Connect(function()
+            if sound.IsPlaying then task.spawn(attempt) end
+        end)
+        sound:GetPropertyChangedSignal("Playing"):Connect(function()
+            if sound.IsPlaying then task.spawn(attempt) end
+        end)
+        if sound.IsPlaying then task.spawn(attempt) end
+    end
+
+    local function scan404Sounds(root)
+        if not root then return end
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("Sound") then check404Sound(obj) end
+        end
+    end
+    scan404Sounds(workspace)
+    workspace.DescendantAdded:Connect(function(obj)
+        if obj:IsA("Sound") then task.defer(check404Sound, obj) end
+    end)
+
+    shared.Error404Auto = E404
+    shared.scan404Sounds = scan404Sounds
+end
+
 
 task.spawn(function()
     for _ = 1, 40 do
