@@ -2480,6 +2480,9 @@ local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
+secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
+    Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
 secGenAuto:Slider({ Title = "Start Delay (s)", Flag = "genStartDelay", Step = 0.1, Value = { Min = 0, Max = 5, Default = 1.5 },
     Callback = function(v) pcall(function() GenConfig.StartDelay = v end) end })
 secGenAuto:Slider({ Title = "Flow Cell Speed (ms)", Flag = "genFlowMs", Step = 1, Value = { Min = 0, Max = 250, Default = 50 },
@@ -4032,9 +4035,6 @@ catSection:Toggle({ Title="Killers", Type="Checkbox", Flag="espKillers", Default
 catSection:Toggle({ Title="Survivors", Type="Checkbox", Flag="espSurvivors", Default=esp.showSurvivors,
     Callback=function(on) pcall(function() esp.showSurvivors=on; if esp.enabled then startESP() end end) end })
 
-catSection:Toggle({ Title="Generators", Type="Checkbox", Flag="espGenerators", Default=esp.showGenerators,
-    Callback=function(on) pcall(function() esp.showGenerators=on; if esp.enabled then startESP() end end) end })
-
 catSection:Toggle({ Title="Gear ESP", Type="Checkbox", Flag="espGears", Default=esp.showGears,
     Callback=function(on) pcall(function() esp.showGears=on; if esp.enabled then startESP() end end) end })
 
@@ -4116,6 +4116,7 @@ shared.esp = esp
 shared.mobOpts = mobOpts
 shared.startESP = startESP
 shared.stopESP = stopESP
+shared.setGeneratorESP = function(on) esp.showGenerators = on; if esp.enabled then startESP() end end
 shared.syncMobAlpha = syncMobAlpha
 shared.findPizza = findPizza
 shared.findZombies = findZombies
@@ -4493,13 +4494,10 @@ do
         end
     end)
 
+    shared.lmsAutoAbilities = lmsAuto
     local secLMSAbilities = tabSurvivor:Section({ Title = "LMS Auto Abilities", Opened = true })
     secLMSAbilities:Toggle({ Title = "Noob — Use Ghostburger in LMS", Type = "Checkbox", Flag = "lmsNoobGhostburger", Default = false,
         Callback = function(on) lmsAuto.Ghostburger.Enabled = on; if not on then lmsAuto.Ghostburger.LastRound = false end end })
-    secLMSAbilities:Toggle({ Title = "007n7 — Use Clone in LMS", Type = "Checkbox", Flag = "lmsN7Clone", Default = false,
-        Callback = function(on) lmsAuto.Clone.Enabled = on; if not on then lmsAuto.Clone.LastRound = false end end })
-    secLMSAbilities:Toggle({ Title = "007n7 — Use C00lgui in LMS", Type = "Checkbox", Flag = "lmsN7C00lgui", Default = false,
-        Callback = function(on) lmsAuto.C00lgui.Enabled = on; if not on then lmsAuto.C00lgui.LastRound = false end end })
 end
 
 -- Infinite Backpack Stack
@@ -6690,41 +6688,31 @@ do
     end
 
     local function invokeCloneAbility()
+        -- Use the game's ability network first; UI simulation is only a fallback.
+        local network = getNetwork()
+        if network and type(network.FireServerConnection) == "function" then
+            local ok, result = pcall(function()
+                return network:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Clone")
+            end)
+            if ok then return true end
+        end
+
+        local remote = hbGetRemote()
+        if remote and remote:IsA("RemoteEvent") then
+            local ok = pcall(function()
+                remote:FireServer("UseActorAbility", { "Clone" })
+            end)
+            if ok then return true end
+        end
+
         local pg = lp:FindFirstChildOfClass("PlayerGui")
         if pg then
             for _, gui in ipairs(pg:GetDescendants()) do
                 if gui:IsA("GuiButton") then
                     local text = tostring(gui.Name .. " " .. (gui:IsA("TextButton") and gui.Text or "")):lower()
-                    if text:find("clone", 1, true) then
-                        if type(firesignal) == "function" then
-                            pcall(firesignal, gui.Activated)
-                            pcall(firesignal, gui.MouseButton1Click)
-                            return true
-                        end
-                    end
-                end
-            end
-        end
-        -- Some executor environments expose VirtualInputManager; use the key
-        -- displayed on the Clone button when one is present.
-        local vim
-        pcall(function() vim = game:GetService("VirtualInputManager") end)
-        if pg and vim then
-            for _, gui in ipairs(pg:GetDescendants()) do
-                if gui:IsA("GuiObject") and tostring(gui.Name):lower():find("clone", 1, true) then
-                    local key
-                    for _, child in ipairs(gui:GetDescendants()) do
-                        if child:IsA("TextLabel") then
-                            local candidate = child.Text:match("^%s*([QERF])%s*$")
-                            if candidate then key = candidate; break end
-                        end
-                    end
-                    if key then
-                        local enumKey = Enum.KeyCode[key]
-                        if enumKey then
-                            pcall(function() vim:SendKeyEvent(true, enumKey, false, game); task.wait(0.04); vim:SendKeyEvent(false, enumKey, false, game) end)
-                            return true
-                        end
+                    if text:find("clone", 1, true) and type(firesignal) == "function" then
+                        local fired = pcall(firesignal, gui.Activated)
+                        if fired then return true end
                     end
                 end
             end
@@ -6743,8 +6731,7 @@ do
             local sourcePos = cloneSoundPosition(sound)
             if not myRoot or not sourcePos or (sourcePos - myRoot.Position).Magnitude > CloneAuto.Range then return end
             if os.clock() - CloneAuto.Last < CloneAuto.Cooldown then return end
-            CloneAuto.Last = os.clock()
-            invokeCloneAbility()
+            if invokeCloneAbility() then CloneAuto.Last = os.clock() end
         end
         if sound.IsPlaying then task.spawn(attempt) end
         sound:GetPropertyChangedSignal("Playing"):Connect(function() if sound.IsPlaying then task.spawn(attempt) end end)
@@ -6762,6 +6749,11 @@ do
         Callback = function(on) CloneAuto.Enabled = on; if on then scanCloneSounds(workspace) end end })
     secClone:Slider({ Title = "Clone Trigger Range", Flag = "auto007CloneRange", Step = 1, Value = { Min = 5, Max = 150, Default = CloneAuto.Range },
         Callback = function(v) CloneAuto.Range = v end })
+    local secCloneLMS = tabClone:Section({ Title = "007n7 LMS Abilities", Opened = true })
+    secCloneLMS:Toggle({ Title = "Use Clone in LMS", Type = "Checkbox", Flag = "lmsN7Clone", Default = false,
+        Callback = function(on) local a = shared.lmsAutoAbilities; if a then a.Clone.Enabled = on; if not on then a.Clone.LastRound = false end end })
+    secCloneLMS:Toggle({ Title = "Use C00lgui in LMS", Type = "Checkbox", Flag = "lmsN7C00lgui", Default = false,
+        Callback = function(on) local a = shared.lmsAutoAbilities; if a then a.C00lgui.Enabled = on; if not on then a.C00lgui.LastRound = false end end })
 end
 
 task.spawn(function()
