@@ -6648,7 +6648,7 @@ end
 
 -- 007n7 automatic clone: the supplied sound-ID list is the trigger set.
 do
-    local CloneAuto = { Enabled = false, Range = 45, Cooldown = 1.25, Last = 0, Seen = setmetatable({}, { __mode = "k" }) }
+    local CloneAuto = { Enabled = false, Range = 45, Cooldown = 1.25, Last = 0, Watched = setmetatable({}, { __mode = "k" }) }
     local CloneSoundIds = {
         100600301396617,101199185291628,101553872555606,101698569375359,104910828105172,
         105204810054381,105207247877248,105516183226360,105840448036441,106836941416453,
@@ -6721,27 +6721,46 @@ do
     end
 
     local function checkCloneSound(sound)
-        if not CloneAuto.Enabled or not sound or not sound:IsA("Sound") or CloneAuto.Seen[sound] then return end
-        local id = tostring(sound.SoundId or ""):match("(%d+)")
-        if not id or not CloneLookup[id] then return end
-        CloneAuto.Seen[sound] = true
+        if not sound or not sound:IsA("Sound") or CloneAuto.Watched[sound] then return end
+        CloneAuto.Watched[sound] = true
+
+        -- Roblox may create the Sound first and assign SoundId afterward.
+        -- Watch both properties so late IDs and reused Sound instances are handled.
         local function attempt()
-            if not CloneAuto.Enabled or not sound.Parent then return end
-            local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            if not CloneAuto.Enabled or not sound.Parent or not sound.IsPlaying then return end
+            local id = tostring(sound.SoundId or ""):match("(%d+)")
+            if not id or not CloneLookup[id] then return end
+
+            local character = lp.Character
+            local myRoot = character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart)
             local sourcePos = cloneSoundPosition(sound)
             if not myRoot or not sourcePos or (sourcePos - myRoot.Position).Magnitude > CloneAuto.Range then return end
             if os.clock() - CloneAuto.Last < CloneAuto.Cooldown then return end
-            if invokeCloneAbility() then CloneAuto.Last = os.clock() end
+
+            if invokeCloneAbility() then
+                CloneAuto.Last = os.clock()
+            end
         end
+
+        sound:GetPropertyChangedSignal("SoundId"):Connect(function()
+            if sound.IsPlaying then task.spawn(attempt) end
+        end)
+        sound:GetPropertyChangedSignal("Playing"):Connect(function()
+            if sound.IsPlaying then task.spawn(attempt) end
+        end)
         if sound.IsPlaying then task.spawn(attempt) end
-        sound:GetPropertyChangedSignal("Playing"):Connect(function() if sound.IsPlaying then task.spawn(attempt) end end)
     end
 
     local function scanCloneSounds(root)
-        for _, obj in ipairs(root:GetDescendants()) do if obj:IsA("Sound") then checkCloneSound(obj) end end
+        if not root then return end
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("Sound") then checkCloneSound(obj) end
+        end
     end
     scanCloneSounds(workspace)
-    workspace.DescendantAdded:Connect(function(obj) if obj:IsA("Sound") then task.defer(checkCloneSound, obj) end end)
+    workspace.DescendantAdded:Connect(function(obj)
+        if obj:IsA("Sound") then task.defer(checkCloneSound, obj) end
+    end)
 
     local tabClone = win:Tab({ Title = "007n7", Icon = "copy" })
     local secClone = tabClone:Section({ Title = "007n7 Auto Clone", Opened = true })
