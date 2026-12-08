@@ -5004,6 +5004,328 @@ secAzureK:Toggle({
 end
 
 -- ============================================================
+-- DUSEKKAR TAB (Beam Aim — hooks RemoteFunction GetMousePosition)
+-- ============================================================
+do
+local tabDusekkar = win:Tab({ Title = "Dusekkar", Icon = "crosshair" })
+
+-- ── State ──
+local dusk = {
+    enabled     = false,
+    targetMode  = "KILLER",   -- "KILLER" | "SURVIVOR"
+    range       = 75,
+    minLead     = 0.03,
+    maxLead     = 0.14,
+}
+
+local dusk_runtimeActive = false
+local dusk_unloaded      = false
+local dusk_remoteFn      = nil
+local dusk_origInvoke    = nil
+local dusk_lastFilterRef = nil
+local dusk_activeConns   = {}
+local dusk_gui           = nil
+local dusk_savedPos      = UDim2.new(1, -116, 0.5, -17)
+
+local dusk_rayParams = RaycastParams.new()
+dusk_rayParams.FilterType        = Enum.RaycastFilterType.Exclude
+dusk_rayParams.RespectCanCollide = true
+dusk_rayParams.IgnoreWater       = true
+
+-- ── helpers ──
+local function dusk_isValidMatch()
+    if not dusk.enabled then return false end
+    local char = lp.Character
+    if not char then return false end
+    local pf        = svc.WS:FindFirstChild("Players")
+    local survivors = pf and pf:FindFirstChild("Survivors")
+    if not survivors or char.Parent ~= survivors then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not (hum and hum.Health > 0) then return false end
+    local map    = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    if not (ingame and ingame:FindFirstChild("Map")) then return false end
+    local name = char.Name:lower()
+    local disp = tostring(char:GetAttribute("ActorDisplayName") or char:GetAttribute("CharacterName") or ""):lower()
+    return name == "dusekkar" or disp == "dusekkar"
+end
+
+local function dusk_hasLOS(fromPos, toPos)
+    local ref = svc.WS:FindFirstChild("Players") or lp.Character
+    if ref and ref ~= dusk_lastFilterRef then
+        dusk_lastFilterRef = ref
+        dusk_rayParams.FilterDescendantsInstances = { ref }
+    end
+    local diff = toPos - fromPos
+    if diff.Magnitude < 1 then return true end
+    return svc.WS:Raycast(fromPos, diff, dusk_rayParams) == nil
+end
+
+local function dusk_getPing()
+    local ok, val = pcall(function()
+        return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    return (ok and type(val) == "number" and val > 0) and (val / 1000) or 0.08
+end
+
+local function dusk_getBestTarget()
+    local char   = lp.Character
+    local myRoot = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
+    if not myRoot then return nil end
+
+    local pf     = svc.WS:FindFirstChild("Players")
+    local folder = pf and pf:FindFirstChild(dusk.targetMode == "KILLER" and "Killers" or "Survivors")
+    if not folder then return nil end
+
+    local myPos   = myRoot.Position
+    local cam     = svc.WS.CurrentCamera
+    local camPos  = cam and cam.CFrame.Position or myPos
+    local camLook = cam and cam.CFrame.LookVector or myRoot.CFrame.LookVector
+
+    local bestRoot, bestScore = nil, math.huge
+    for _, model in ipairs(folder:GetChildren()) do
+        if model:IsA("Model") and model ~= char then
+            local root = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+            local hum  = model:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health > 0 then
+                local dist = (root.Position - myPos).Magnitude
+                if dist <= dusk.range and dist > 0.5 then
+                    local vis      = dusk_hasLOS(myPos + Vector3.new(0, 1.5, 0), root.Position + Vector3.new(0, 1.2, 0))
+                    local toTarget = root.Position - camPos
+                    local dot      = toTarget.Magnitude > 0.01 and camLook:Dot(toTarget.Unit) or 0
+                    local score    = dist * 0.45 + (1 - math.clamp(dot, -1, 1)) * 22 + (vis and 0 or 90)
+                    if score < bestScore then bestRoot, bestScore = root, score end
+                end
+            end
+        end
+    end
+    if not bestRoot then return nil end
+
+    local lead = math.clamp(dusk_getPing() * 0.65, dusk.minLead, dusk.maxLead)
+    local vel  = bestRoot.AssemblyLinearVelocity
+    return bestRoot.Position + Vector3.new(vel.X * lead, math.clamp(vel.Y * lead * 0.35, -1.2, 1.2), vel.Z * lead)
+end
+
+-- ── Remote hook ──
+local function dusk_hookRemote()
+    if dusk_remoteFn then return end
+    local ok, rf = pcall(function()
+        return svc.RS.Modules.Network.Network:WaitForChild("RemoteFunction", 5)
+    end)
+    if not (ok and rf and rf:IsA("RemoteFunction")) then return end
+    dusk_remoteFn = rf
+
+    local okCb, cur = pcall(function()
+        return typeof(getcallbackvalue) == "function" and getcallbackvalue(rf, "OnClientInvoke") or rf.OnClientInvoke
+    end)
+    dusk_origInvoke = okCb and cur or nil
+
+    rf.OnClientInvoke = function(request, ...)
+        if not dusk_unloaded and dusk_runtimeActive and dusk.enabled and request == "GetMousePosition" then
+            local aimPos = dusk_getBestTarget()
+            if aimPos then return aimPos end
+        end
+        if dusk_origInvoke then return dusk_origInvoke(request, ...) end
+    end
+end
+
+-- ── Floating toggle button (draggable, like original) ──
+local function dusk_buildToggleBtn()
+    local parent = (typeof(gethui) == "function" and pcall(gethui) and gethui()) or game:GetService("CoreGui")
+    local old = parent:FindFirstChild("__DUSEKKAR_BeamAimUI_V1PR")
+    if old then old:Destroy() end
+
+    dusk_gui = Instance.new("ScreenGui")
+    dusk_gui.Name           = "__DUSEKKAR_BeamAimUI_V1PR"
+    dusk_gui.ResetOnSpawn   = false
+    dusk_gui.IgnoreGuiInset = true
+    dusk_gui.DisplayOrder   = 50
+    dusk_gui.Parent         = parent
+
+    local btn = Instance.new("TextButton")
+    btn.Size                = UDim2.fromOffset(96, 34)
+    btn.Position            = dusk_savedPos
+    btn.BackgroundTransparency = 0
+    btn.Font                = Enum.Font.GothamBold
+    btn.TextSize            = 13
+    btn.TextColor3          = Color3.fromRGB(255, 255, 255)
+    btn.AutoButtonColor     = false
+    btn.Parent              = dusk_gui
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+    local stroke = Instance.new("UIStroke", btn)
+    stroke.Thickness = 1.5
+
+    local function refreshBtn()
+        local isKiller = dusk.targetMode == "KILLER"
+        btn.Text             = isKiller and "▶ KILLER" or "▶ SURVIVOR"
+        btn.BackgroundColor3 = isKiller and Color3.fromRGB(205, 35, 35) or Color3.fromRGB(35, 175, 65)
+        stroke.Color         = isKiller and Color3.fromRGB(130, 15, 15) or Color3.fromRGB(18, 110, 38)
+    end
+    refreshBtn()
+
+    local activeInput, stateConn, startInputPos, startBtnPos, dragging = nil, nil, nil, nil, false
+
+    local function endActiveInput(fireClick)
+        if not activeInput then return end
+        local wasDrag = dragging
+        if stateConn then pcall(function() stateConn:Disconnect() end); stateConn = nil end
+        activeInput, dragging = nil, false
+        if fireClick and not wasDrag then
+            dusk.targetMode = dusk.targetMode == "KILLER" and "SURVIVOR" or "KILLER"
+            refreshBtn()
+        end
+    end
+
+    dusk_activeConns[#dusk_activeConns + 1] = btn.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        if activeInput then
+            local st = activeInput.UserInputState
+            if st ~= Enum.UserInputState.Begin and st ~= Enum.UserInputState.Change then endActiveInput(false)
+            else return end
+        end
+        activeInput   = input
+        startInputPos = input.Position
+        startBtnPos   = Vector2.new(btn.AbsolutePosition.X, btn.AbsolutePosition.Y)
+        dragging      = false
+        stateConn     = input.Changed:Connect(function()
+            if input ~= activeInput then return end
+            local st = input.UserInputState
+            if st == Enum.UserInputState.End then endActiveInput(true)
+            elseif st == Enum.UserInputState.Cancel then endActiveInput(false) end
+        end)
+    end)
+
+    dusk_activeConns[#dusk_activeConns + 1] = svc.Input.InputChanged:Connect(function(input)
+        if not activeInput then return end
+        local isTouch = input == activeInput
+        local isMouse = activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement
+        if not (isTouch or isMouse) then return end
+        local dx, dy = input.Position.X - startInputPos.X, input.Position.Y - startInputPos.Y
+        if not dragging and (dx * dx + dy * dy) >= 144 then dragging = true end
+        if dragging then
+            local cam = svc.WS.CurrentCamera
+            local vp  = cam and cam.ViewportSize or Vector2.new(1280, 720)
+            dusk_savedPos = UDim2.fromOffset(
+                math.clamp(startBtnPos.X + dx, 4, vp.X - btn.AbsoluteSize.X - 4),
+                math.clamp(startBtnPos.Y + dy, 4, vp.Y - btn.AbsoluteSize.Y - 4)
+            )
+            btn.Position = dusk_savedPos
+        end
+    end)
+
+    dusk_activeConns[#dusk_activeConns + 1] = svc.Input.InputEnded:Connect(function(input)
+        if input == activeInput then endActiveInput(true) end
+    end)
+end
+
+-- ── Runtime start / stop ──
+local function dusk_stopRuntime()
+    if not dusk_runtimeActive then return end
+    dusk_runtimeActive = false
+    for _, c in ipairs(dusk_activeConns) do pcall(function() c:Disconnect() end) end
+    table.clear(dusk_activeConns)
+    if dusk_gui then pcall(function() dusk_gui:Destroy() end); dusk_gui = nil end
+end
+
+local function dusk_startRuntime()
+    if dusk_runtimeActive or dusk_unloaded then return end
+    dusk_runtimeActive = true
+    dusk_hookRemote()
+    dusk_buildToggleBtn()
+end
+
+-- Role watcher: show/hide floating button when Dusekkar is active
+task.spawn(function()
+    while not dusk_unloaded do
+        if dusk.enabled and dusk_isValidMatch() then
+            if not dusk_runtimeActive then dusk_startRuntime() end
+        else
+            if dusk_runtimeActive then dusk_stopRuntime() end
+        end
+        task.wait(0.4)
+    end
+end)
+
+-- ── UI ──
+local secDuskCore = tabDusekkar:Section({ Title = "Dusekkar Beam Aim", Opened = true })
+
+secDuskCore:Toggle({
+    Title    = "Enable Beam Aim",
+    Type     = "Checkbox",
+    Flag     = "duskEnabled",
+    Default  = false,
+    Callback = function(on)
+        pcall(function()
+            dusk.enabled = on
+            if not on then
+                dusk_stopRuntime()
+                -- restore original invoke if loaded
+                if dusk_remoteFn and dusk_origInvoke then
+                    pcall(function() dusk_remoteFn.OnClientInvoke = dusk_origInvoke end)
+                end
+            else
+                -- re-hook if remote was already found
+                if dusk_remoteFn then
+                    dusk_remoteFn.OnClientInvoke = function(request, ...)
+                        if not dusk_unloaded and dusk.enabled and request == "GetMousePosition" then
+                            local aimPos = dusk_getBestTarget()
+                            if aimPos then return aimPos end
+                        end
+                        if dusk_origInvoke then return dusk_origInvoke(request, ...) end
+                    end
+                end
+            end
+        end)
+    end
+})
+
+secDuskCore:Dropdown({
+    Title    = "Target Team",
+    Flag     = "duskTargetMode",
+    Values   = { "KILLER", "SURVIVOR" },
+    Value    = dusk.targetMode,
+    Callback = function(v)
+        pcall(function()
+            if type(v) == "table" then v = v[1] end
+            dusk.targetMode = v
+        end)
+    end
+})
+
+local secDuskRange = tabDusekkar:Section({ Title = "Range & Prediction", Opened = true })
+
+secDuskRange:Slider({
+    Title    = "Aim Range (studs)",
+    Flag     = "duskRange",
+    Step     = 5,
+    Value    = { Min = 20, Max = 250, Default = dusk.range },
+    Callback = function(v) pcall(function() dusk.range = v end) end
+})
+
+secDuskRange:Slider({
+    Title    = "Min Lead (s × 100)",
+    Flag     = "duskMinLead",
+    Step     = 1,
+    Value    = { Min = 1, Max = 20, Default = math.floor(dusk.minLead * 100 + 0.5) },
+    Callback = function(v) pcall(function() dusk.minLead = v / 100 end) end
+})
+
+secDuskRange:Slider({
+    Title    = "Max Lead (s × 100)",
+    Flag     = "duskMaxLead",
+    Step     = 1,
+    Value    = { Min = 5, Max = 50, Default = math.floor(dusk.maxLead * 100 + 0.5) },
+    Callback = function(v) pcall(function() dusk.maxLead = v / 100 end) end
+})
+
+local secDuskInfo = tabDusekkar:Section({ Title = "Info", Opened = true })
+secDuskInfo:Label({ Title = "Only active when playing as Dusekkar (survivor)." })
+secDuskInfo:Label({ Title = "Hooks GetMousePosition remote — beam auto-tracks nearest target." })
+secDuskInfo:Label({ Title = "Floating button shows current target team. Click to toggle team, drag to move." })
+
+end -- tabDusekkar
+
+-- ============================================================
 -- AUTO BLOCK TAB (Forsaken ViperBlock engine — full port)
 -- ============================================================
 do
@@ -7672,23 +7994,61 @@ do
         local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
         task.wait(BS.StartDelay)
         if not char or not char.Parent then BS.Running = false; return end
+
+        local killer  = BS_GetFirstKiller()
+        local kHrp    = killer and killer:FindFirstChild("HumanoidRootPart")
+        local myHrp   = char:FindFirstChild("HumanoidRootPart")
+        if not kHrp or not myHrp then BS.Running = false; return end
+
+        -- Build an anchored stand-in part positioned directly behind the killer
+        -- and make it the character's PrimaryPart so the position hook serialises
+        -- its CFrame as the network position for the duration of the stab window.
         local place = Instance.new("Part")
-        place.Name = "place"; place.Size = Vector3.new(2,2,2); place.Transparency = 1
-        place.CanCollide = false; place.Anchored = true; place.Parent = char
-        local oldPP = char.PrimaryPart
+        place.Name        = "place"
+        place.Size        = Vector3.new(2, 2, 2)
+        place.Transparency = 1
+        place.CanCollide  = false
+        place.Anchored    = true
+        place.Parent      = char
+
+        local oldPP    = char.PrimaryPart
         local oldSpeed = BS.Speed and BS.Speed.Value or 16
+
+        -- Immediately snap place behind killer so the first network tick is correct.
+        local function updatePlaceCF()
+            if not (kHrp and kHrp.Parent and place and place.Parent) then return end
+            local pingLead   = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+            local vel        = kHrp.AssemblyLinearVelocity
+            local predicted  = kHrp.CFrame + Vector3.new(vel.X, 0, vel.Z) * pingLead
+            -- +Z in killer-local space = behind the killer (killer looks -Z by Roblox convention)
+            local behindDist = math.clamp(BS.BehindStuds, 1, 15)
+            local behind     = predicted * CFrame.new(0, 0, behindDist)
+            -- Keep the Y at the survivor's feet so the server validates it
+            place.CFrame = CFrame.new(
+                Vector3.new(behind.Position.X, myHrp.Position.Y, behind.Position.Z),
+                Vector3.new(kHrp.Position.X,   myHrp.Position.Y, kHrp.Position.Z)
+            )
+        end
+        updatePlaceCF()
+
+        -- Set as PrimaryPart BEFORE enabling Doitmate so the hook picks it up immediately.
+        char.PrimaryPart = place
+        if BS.Speed then BS.Speed.Value = 0 end
         if BS.MoreDirect then BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectRN = false end
+
+        BS.Doitmate = true
         local st = os.clock()
         while os.clock() - st < BS.Duration do
             if not char.Parent or not place.Parent or not BS.Enabled then break end
-            if BS.Speed then BS.Speed.Value = 0 end
-            BS.Doitmate = true
-            RunService.PreRender:Wait()
+            updatePlaceCF()
+            RunService.Heartbeat:Wait()
         end
+
+        BS.Doitmate = false
         if place and place.Parent then place:Destroy() end
         if char and char.Parent then char.PrimaryPart = oldPP end
         if BS.Speed then BS.Speed.Value = oldSpeed end
-        BS.Doitmate = false
+
         if BS.MoreDirect then
             BS.MoreDirectRN = true; task.wait(0.01); BS.MoreDirectEnd = true
             BS.MoreDirectRN = false; task.wait(0.01); BS.MoreDirectEnd = false
@@ -7721,48 +8081,104 @@ do
             return
         end
 
-        -- First leg: 90 degrees away from the killer's approach line.
-        -- Second leg: continue around the killer to the 270-degree rear point.
-        local toward = toKiller.Unit
-        local sideSign = ((startPos - kHrp.Position):Dot(kHrp.CFrame.RightVector) >= 0) and 1 or -1
-        local side = kHrp.CFrame.RightVector * sideSign
-        local sidePoint = Vector3.new(startPos.X, kHrp.Position.Y, startPos.Z) + side * math.max(2, BS.BehindStuds)
-        local predictedKiller = kHrp.CFrame + Vector3.new(kHrp.AssemblyLinearVelocity.X, 0, kHrp.AssemblyLinearVelocity.Z) * math.clamp(BS_GetPing() / 1000, 0, 0.18)
-        local backPoint = (predictedKiller * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))).Position
+        -- Orbit geometry:
+        --   The killer is at the origin of the orbit circle.
+        --   radius  = BehindStuds (clamped 1–15).
+        --   0°      = the direction from killer → player right now.
+        --   90°     = 90° rotated away from killer (first tween leg — sidestep).
+        --   270°    = directly behind the killer (second tween leg — backstab).
+        --
+        --   We pick the rotation direction (CW or CCW) so the 90° side point is the
+        --   one the player is closest to — i.e. we always go the short way around to
+        --   the side before swinging to the rear.
+        local radius = math.clamp(BS.BehindStuds, 1, 15)
+        local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+        local kVel = kHrp.AssemblyLinearVelocity
+        -- Predict killer position one ping ahead (flat, ignore Y)
+        local killerGroundPos = Vector3.new(
+            kHrp.Position.X + kVel.X * pingLead,
+            kHrp.Position.Y,
+            kHrp.Position.Z + kVel.Z * pingLead
+        )
+        -- Unit vector from killer toward player (flat)
+        local killerToPlayer = Vector3.new(startPos.X - killerGroundPos.X, 0, startPos.Z - killerGroundPos.Z)
+        if killerToPlayer.Magnitude < 0.01 then killerToPlayer = kHrp.CFrame.LookVector * -1 end
+        killerToPlayer = killerToPlayer.Unit
+        -- Perpendicular (choose the side the player is already closer to so we go the short way)
+        local perpCW  = Vector3.new( killerToPlayer.Z, 0, -killerToPlayer.X)  -- 90° CW
+        local perpCCW = Vector3.new(-killerToPlayer.Z, 0,  killerToPlayer.X)  -- 90° CCW
+        local playerFlat = Vector3.new(startPos.X, killerGroundPos.Y, startPos.Z)
+        local dotCW  = (playerFlat - killerGroundPos):Dot(perpCW)
+        local perp   = dotCW >= 0 and perpCW or perpCCW          -- pick closer side
+
+        -- 90°  leg: killer centre + perp * radius  (to the killer's side)
+        local sidePoint = killerGroundPos + perp * radius
+        sidePoint = Vector3.new(sidePoint.X, startPos.Y, sidePoint.Z)
+
+        -- 270° leg: directly behind killer = killer centre + (killerToPlayer) * radius
+        --           killerToPlayer points FROM killer TO player = same direction we came from,
+        --           so +killerToPlayer is the "in front of killer from his perspective" direction.
+        --           The rear (270°) is killerToPlayer itself offset from the killer: killer + killerToPlayer * radius.
+        --           That places the player at the spot that is "opposite to where the killer is facing them from".
+        local backPoint = killerGroundPos + killerToPlayer * radius
+        backPoint = Vector3.new(backPoint.X, startPos.Y, backPoint.Z)
 
         if BS.Speed then BS.Speed.Value = 0 end
         BS.Doitmate = true
-        local function tweenTo(position, time)
+
+        -- tweenTo(position, time, lookTarget)
+        --   position   : world-space destination for the HRP
+        --   time       : tween duration in seconds
+        --   lookTarget : world-space point the character should face at the destination
+        local function tweenTo(position, time, lookTarget)
             if not (hrp and hrp.Parent and char.Parent and BS.DashstabEnabled) then return false end
-            local look = Vector3.new(kHrp.Position.X, position.Y, kHrp.Position.Z)
-            local goal = CFrame.lookAt(position, look)
-            local startCF = hrp.CFrame
-            local startedAt = os.clock()
-            local duration = math.max(0.04, time)
-            local tween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = goal })
+            -- Build goal CFrame: stand at position, look toward lookTarget (flat Y)
+            local look = Vector3.new(lookTarget.X, position.Y, lookTarget.Z)
+            local goal
+            if (look - position).Magnitude > 0.01 then
+                goal = CFrame.lookAt(position, look)
+            else
+                goal = CFrame.new(position)
+            end
+            local startCF    = hrp.CFrame
+            local startedAt  = os.clock()
+            local tweenDur   = math.max(0.04, time)
+            local tween      = TweenService:Create(hrp,
+                TweenInfo.new(tweenDur, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { CFrame = goal }
+            )
             BS.DashTweenCF = startCF
             local pathConn = RunService.Heartbeat:Connect(function()
-                local alpha = math.clamp((os.clock() - startedAt) / duration, 0, 1)
+                local alpha = math.clamp((os.clock() - startedAt) / tweenDur, 0, 1)
                 BS.DashTweenCF = startCF:Lerp(goal, alpha)
             end)
             tween:Play()
             local completed = false
             local connection
-            connection = tween.Completed:Connect(function() completed = true; if connection then connection:Disconnect() end end)
-            local timeout = os.clock() + time + 0.2
+            connection = tween.Completed:Connect(function()
+                completed = true
+                if connection then connection:Disconnect() end
+            end)
+            local timeout = os.clock() + time + 0.3
             while not completed and os.clock() < timeout and BS.DashstabEnabled and char.Parent do
                 RunService.Heartbeat:Wait()
             end
             pcall(function() tween:Cancel() end)
             if connection then connection:Disconnect() end
-            if pathConn then pathConn:Disconnect() end
+            if pathConn   then pathConn:Disconnect()   end
             BS.DashTweenCF = nil
             return completed or (hrp.Position - position).Magnitude < 2
         end
 
-        tweenTo(sidePoint, half)
+        -- Leg 1: move to 90° side point, face AWAY from killer (look in the direction
+        --        of travel, i.e. away from killerGroundPos).
+        local awayLook = sidePoint + (sidePoint - killerGroundPos)
+        tweenTo(sidePoint, half, awayLook)
+
+        -- Leg 2: swing to 270° rear point (behind killer), face TOWARD killer so the
+        --        stab hitbox lands on his back.
         if BS.DashstabEnabled and char.Parent then
-            tweenTo(backPoint, half)
+            tweenTo(backPoint, half, killerGroundPos)
         end
 
         BS.Doitmate = false
@@ -7786,25 +8202,31 @@ do
                     if killer and hrp then
                         local kHrp = killer:FindFirstChild("HumanoidRootPart")
                         if kHrp then
-                            local pingMs = math.clamp(BS_GetPing(), 0, 300)
-                            local pingLead = math.clamp(pingMs / 1000, 0, 0.18)
-                            local targetVelocity = kHrp.AssemblyLinearVelocity
-                            local predicted = kHrp.CFrame + Vector3.new(targetVelocity.X, 0, targetVelocity.Z) * pingLead
-                            local behindDistance = math.clamp(BS.BehindStuds, 1, 15)
-                            -- A small ping lead helps keep the rear point aligned with a moving killer.
-                            local tCF  = predicted * CFrame.new(0, 0, behindDistance)
                             local tDir = hrp.CFrame * CFrame.new(0, -90000, 0)
                             local tEnd = hrp.CFrame
                             if BS.DaggerBackstabActive and BS.DaggerCF then
+                                -- Dagger hitbox: position supplied by BS_StartDaggerBackstab
                                 args[1] = CharRep.Serialize(BS.DaggerCF, hrp.AssemblyLinearVelocity)
                             elseif BS.DashTweenCF and BS.Doitmate then
+                                -- Dashstab tween: interpolated CFrame updated by tweenTo()
                                 args[1] = CharRep.Serialize(BS.DashTweenCF, hrp.AssemblyLinearVelocity)
                             elseif BS.MoreDirectRN then
                                 args[1] = CharRep.Serialize(tDir, hrp.AssemblyLinearVelocity)
                             elseif BS.MoreDirectEnd then
                                 args[1] = CharRep.Serialize(tEnd, hrp.AssemblyLinearVelocity)
                             elseif BS.Doitmate then
-                                args[1] = CharRep.Serialize(tCF, hrp.AssemblyLinearVelocity)
+                                -- Plain backstab: read PrimaryPart (the placed part) which is
+                                -- updated behind the killer every Heartbeat by BS_RunPlaceSequence.
+                                local pp = char and char.PrimaryPart
+                                local spoofCF = (pp and pp.Name == "place") and pp.CFrame or nil
+                                if not spoofCF then
+                                    -- Fallback: recompute in case the part isn't ready yet
+                                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                                    local vel = kHrp.AssemblyLinearVelocity
+                                    local predicted = kHrp.CFrame + Vector3.new(vel.X, 0, vel.Z) * pingLead
+                                    spoofCF = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
+                                end
+                                args[1] = CharRep.Serialize(spoofCF, hrp.AssemblyLinearVelocity)
                             end
                         end
                     end
@@ -7816,8 +8238,32 @@ do
 
     -- Ability event watcher: every Dagger cast snaps the query/collision hitbox
     -- behind the nearest killer; crouch + Dagger arms the Dashstab animation path.
-    local BSAbilityRemote = hbGetRemote()
-    if BSAbilityRemote then
+    -- Use a deferred task so the remote is guaranteed to exist by the time we bind.
+    task.spawn(function()
+        local BSAbilityRemote = hbGetRemote()
+        if not BSAbilityRemote then
+            -- hbGetRemote() searches synchronously; if it returns nil the remote
+            -- hasn't replicated yet — wait up to 10 s for it.
+            local ok, rf = pcall(function()
+                return ReplicatedStorage:WaitForChild("Modules", 3)
+                    :WaitForChild("Network", 3)
+                    :WaitForChild("Network", 3)
+                    :WaitForChild("RemoteEvent", 10)
+            end)
+            if ok and rf and rf:IsA("RemoteEvent") then
+                BSAbilityRemote = rf
+            else
+                -- Last resort: re-poll hbGetRemote every half-second for 15 s
+                local deadline = os.clock() + 15
+                while os.clock() < deadline do
+                    task.wait(0.5)
+                    BSAbilityRemote = hbGetRemote()
+                    if BSAbilityRemote then break end
+                end
+            end
+        end
+        if not BSAbilityRemote then return end -- give up
+
         BSAbilityRemote.OnClientEvent:Connect(function(action, data)
             if action ~= "UseActorAbility" or type(data) ~= "table" then return end
             local rawAbility = data[1]
@@ -7835,7 +8281,7 @@ do
                 end
             end
         end)
-    end
+    end)
 
     -- Animation hook per character
     local function BS_HookChar(character)
