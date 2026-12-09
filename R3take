@@ -484,7 +484,11 @@ local sk8_hookedBtn, sk8_lastHookedBtn
 
 pcall(function()
 	local mods = sk8_RS:WaitForChild("Modules", 5)
-	local net = mods:WaitForChild("Network", 5)
+	local net = mods and mods:WaitForChild("Network", 5)
+	if not net then
+		warn("[v1prware] Sk8 Anywhere: ReplicatedStorage.Modules.Network was not found")
+		return
+	end
 	sk8_fallbackRemote = net:FindFirstChild("RemoteEvent")
 	local mod = net:FindFirstChild("Network")
 	if mod then
@@ -5833,11 +5837,25 @@ local CONFIG = {
 }
 
 local Assets = ReplicatedStorage:WaitForChild("Assets", 10)
-local NetworkMod = ReplicatedStorage:WaitForChild("Modules", 10):WaitForChild("Network", 10):WaitForChild("Network", 10)
-local Network = require(NetworkMod)
+local ModulesFolder = ReplicatedStorage:WaitForChild("Modules", 10)
+local NetworkFolder = ModulesFolder and ModulesFolder:WaitForChild("Network", 10)
+local NetworkMod = NetworkFolder and NetworkFolder:WaitForChild("Network", 10)
+if not NetworkMod or not NetworkMod:IsA("ModuleScript") then
+	warn("[v1prware] Anti-Block: Network module was not found; feature was not started")
+	return
+end
+local networkOk, Network = pcall(require, NetworkMod)
+if not networkOk or type(Network) ~= "table" then
+	warn("[v1prware] Anti-Block: Network module failed to load: " .. tostring(Network))
+	return
+end
 local PlayersFolder = Workspace:WaitForChild("Players", 10)
-local KillersFolder = PlayersFolder:WaitForChild("Killers", 10)
-local SurvivorsFolder = PlayersFolder:WaitForChild("Survivors", 10)
+local KillersFolder = PlayersFolder and PlayersFolder:WaitForChild("Killers", 10)
+local SurvivorsFolder = PlayersFolder and PlayersFolder:WaitForChild("Survivors", 10)
+if not (KillersFolder and SurvivorsFolder) then
+	warn("[v1prware] Anti-Block: player role folders were not found; feature was not started")
+	return
+end
 
 local hookFn = (typeof(hookfunction) == "function" and hookfunction) or (typeof(replaceclosure) == "function" and replaceclosure)
 local restoreFn = typeof(restorefunction) == "function" and restorefunction
