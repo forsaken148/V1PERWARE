@@ -3607,64 +3607,83 @@ secKillerExtras:Toggle({
 })
 do
     local parentTab = tabKiller
-    pcall(function() if tabInterface then parentTab = tabInterface end end)
+    pcall(function()
+        if tabInterface then
+            parentTab = tabInterface
+        end
+    end)
     local secUtil = parentTab:Section({ Title = "Utility Features", Opened = true })
+
     secUtil:Toggle({
         Title = "Better Bumper", Type = "Checkbox", Flag = "betterBumperOn", Default = false,
         Callback = function(on)
             pcall(function()
                 local env = (typeof(getgenv) == "function" and getgenv()) or _G
                 if on then
-                    if type(shared.loadBetterBumper) == "function" then shared.loadBetterBumper() end
+                    if type(shared.loadBetterBumper) == "function" then
+                        shared.loadBetterBumper()
+                    end
                 else
-                    if type(env.__BETTER_BUMPER_UNLOAD) == "function" then pcall(env.__BETTER_BUMPER_UNLOAD) end
-secUtil:Toggle({
-    Title = "Hitbox Color Changer", Type = "Checkbox", Flag = "hitboxColorOn", Default = false,
-    Callback = function(on)
-        pcall(function()
-            local env = (typeof(getgenv) == "function" and getgenv()) or _G
-            if on then
-                if type(shared.loadHitboxColor) == "function" then shared.loadHitboxColor() end
-            else
-                if type(env.__HITBOX_COLOR_UNLOAD) == "function" then pcall(env.__HITBOX_COLOR_UNLOAD) end
-                if type(rawget(_G, "__HITBOX_COLOR_UNLOAD")) == "function" then pcall(rawget(_G, "__HITBOX_COLOR_UNLOAD")) end
-            end
-        end)
-    end
-})
-secUtil:Toggle({
-    Title = "Spectate Detector HUD", Type = "Checkbox", Flag = "specDetectorOn", Default = false,
-    Callback = function(on)
-        pcall(function()
-            local env = (typeof(getgenv) == "function" and getgenv()) or _G
-            if on then
-                if type(shared.loadSpecDetector) == "function" then shared.loadSpecDetector() end
-            else
-                if type(env.__SPEC_DETECTOR_UNLOAD) == "function" then pcall(env.__SPEC_DETECTOR_UNLOAD) end
-                if type(rawget(_G, "__SPEC_DETECTOR_UNLOAD")) == "function" then pcall(rawget(_G, "__SPEC_DETECTOR_UNLOAD")) end
-            end
-        end)
-    end
-})
-secUtil:Toggle({
-    Title = "Show Ghosts", Type = "Checkbox", Flag = "showGhostsOn", Default = false,
-    Callback = function(on)
-        pcall(function()
-            local env = (typeof(getgenv) == "function" and getgenv()) or _G
-            if on then
-                if type(shared.loadShowGhosts) == "function" then shared.loadShowGhosts() end
-            else
-                if type(env.__GHOST_UNLOAD) == "function" then pcall(env.__GHOST_UNLOAD) end
-                if type(rawget(_G, "__GHOST_UNLOAD")) == "function" then pcall(rawget(_G, "__GHOST_UNLOAD")) end
-            end
-        end)
-    end
-})
+                    if type(env.__BETTER_BUMPER_UNLOAD) == "function" then
+                        pcall(env.__BETTER_BUMPER_UNLOAD)
+                    end
+                end
+            end)
+        end
+    })
+
+    secUtil:Toggle({
+        Title = "Hitbox Color Changer", Type = "Checkbox", Flag = "hitboxColorOn", Default = false,
+        Callback = function(on)
+            pcall(function()
+                local env = (typeof(getgenv) == "function" and getgenv()) or _G
+                if on then
+                    if type(shared.loadHitboxColor) == "function" then shared.loadHitboxColor() end
+                else
+                    if type(env.__HITBOX_COLOR_UNLOAD) == "function" then pcall(env.__HITBOX_COLOR_UNLOAD) end
+                    if type(rawget(_G, "__HITBOX_COLOR_UNLOAD")) == "function" then
+                        pcall(rawget(_G, "__HITBOX_COLOR_UNLOAD"))
+                    end
+                end
+            end)
+        end
+    })
+
+    secUtil:Toggle({
+        Title = "Spectate Detector HUD", Type = "Checkbox", Flag = "specDetectorOn", Default = false,
+        Callback = function(on)
+            pcall(function()
+                local env = (typeof(getgenv) == "function" and getgenv()) or _G
+                if on then
+                    if type(shared.loadSpecDetector) == "function" then shared.loadSpecDetector() end
+                else
+                    if type(env.__SPEC_DETECTOR_UNLOAD) == "function" then pcall(env.__SPEC_DETECTOR_UNLOAD) end
+                    if type(rawget(_G, "__SPEC_DETECTOR_UNLOAD")) == "function" then
+                        pcall(rawget(_G, "__SPEC_DETECTOR_UNLOAD"))
+                    end
+                end
+            end)
+        end
+    })
+
+    secUtil:Toggle({
+        Title = "Show Ghosts", Type = "Checkbox", Flag = "showGhostsOn", Default = false,
+        Callback = function(on)
+            pcall(function()
+                local env = (typeof(getgenv) == "function" and getgenv()) or _G
+                if on then
+                    if type(shared.loadShowGhosts) == "function" then shared.loadShowGhosts() end
+                else
+                    if type(env.__GHOST_UNLOAD) == "function" then pcall(env.__GHOST_UNLOAD) end
+                    if type(rawget(_G, "__GHOST_UNLOAD")) == "function" then
+                        pcall(rawget(_G, "__GHOST_UNLOAD"))
+                    end
                 end
             end)
         end
     })
 end
+
 shared.loadHitboxColor = function()
     local env = (typeof(getgenv) == "function" and getgenv()) or _G
     if type(env.__HITBOX_COLOR_UNLOAD) == "function" then pcall(env.__HITBOX_COLOR_UNLOAD) end
@@ -6748,6 +6767,8 @@ end
     if not fn then warn("[v1prware] loadG666Ctrl compile failed: " .. tostring(err)) return end
     local ok, e = pcall(fn)
     if not ok then warn("[v1prware] loadG666Ctrl failed: " .. tostring(e)) end
+end
+
 -- skipped loadG666Pursuit
 shared.loadCKSilent = function()
     local env = (typeof(getgenv) == "function" and getgenv()) or _G
