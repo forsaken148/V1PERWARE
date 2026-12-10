@@ -1021,6 +1021,166 @@ if not win then
     error("Failed to create window - WindUI may be incompatible")
 end
 
+
+-- ============================================================
+-- CHARACTER MODULE LAUNCHER
+-- Hide character-specific controls from the main window and load
+-- each character's standalone source from the extracted package.
+-- ============================================================
+
+local __viperAllowedSections = {
+    Survivor = {
+        ["Shedletsky"] = false,
+        ["Veeronica"] = false,
+        ["Chance"] = false,
+        ["Jane Doe"] = false,
+    },
+}
+local __viperHiddenTabs = {
+    ["Auto Block"] = true,
+    ["Veeronica"] = true,
+    ["Elliot"] = true,
+    ["007n7"] = true,
+    ["Two Time"] = true,
+}
+local __viperDummy
+__viperDummy = setmetatable({}, {
+    __index = function()
+        return function() return __viperDummy end
+    end
+})
+
+local function __ViperWrapSection(realSection)
+    return setmetatable({}, {
+        __index = function(_, key)
+            local value = realSection[key]
+            if type(value) == "function" then
+                return function(_, ...)
+                    return value(realSection, ...)
+                end
+            end
+            return value
+        end
+    })
+end
+
+local function __ViperTab(config)
+    local tabName = tostring(config and config.Title or "")
+    if __viperHiddenTabs[tabName] then
+        return __viperDummy
+    end
+
+    local realTab = win:Tab(config)
+    return setmetatable({}, {
+        __index = function(_, key)
+            if key == "Section" then
+                return function(_, sectionConfig)
+                    local sectionName = tostring(sectionConfig and sectionConfig.Title or "")
+                    local hidden = __viperAllowedSections[tabName]
+                    if hidden and hidden[sectionName] == false then
+                        return __viperDummy
+                    end
+                    return __ViperWrapSection(realTab:Section(sectionConfig))
+                end
+            end
+
+            local value = realTab[key]
+            if type(value) == "function" then
+                return function(_, ...)
+                    return value(realTab, ...)
+                end
+            end
+            return value
+        end
+    })
+end
+
+local __viperLoadedModules = {}
+local function __ViperLoadModule(fileName)
+    if __viperLoadedModules[fileName] then
+        warn("[V1PRWARE] " .. fileName .. " is already loaded.")
+        return
+    end
+
+    if type(readfile) ~= "function" then
+        warn("[V1PRWARE] This executor does not support readfile; extract the Viperware_8_Sources folder first.")
+        return
+    end
+    if type(loadstring) ~= "function" then
+        warn("[V1PRWARE] This executor does not support loadstring.")
+        return
+    end
+
+    local content
+    local paths = {
+        "Viperware_8_Sources/" .. fileName,
+        fileName,
+    }
+    for _, path in ipairs(paths) do
+        local ok, result = pcall(readfile, path)
+        if ok and type(result) == "string" and #result > 0 then
+            content = result
+            break
+        end
+    end
+
+    if not content then
+        warn("[V1PRWARE] Could not find " .. fileName .. ". Extract the ZIP so the Viperware_8_Sources folder is beside the main script.")
+        return
+    end
+
+    local compileOK, chunk = pcall(loadstring, content)
+    if not compileOK or type(chunk) ~= "function" then
+        warn("[V1PRWARE] Failed to compile " .. fileName .. ": " .. tostring(chunk))
+        return
+    end
+
+    local runOK, runError = pcall(chunk)
+    if not runOK then
+        warn("[V1PRWARE] Failed to load " .. fileName .. ": " .. tostring(runError))
+        return
+    end
+
+    __viperLoadedModules[fileName] = true
+    print("[V1PRWARE] Loaded " .. fileName)
+end
+
+local tabCharacter = __ViperTab({ Title = "Character", Icon = "users" })
+local secCharacter = tabCharacter:Section({ Title = "Character Modules", Opened = true })
+
+secCharacter:Button({
+    Title = "Guest1337",
+    Callback = function() __ViperLoadModule("ViperBlock.lua") end
+})
+secCharacter:Button({
+    Title = "007n7",
+    Callback = function() __ViperLoadModule("ViperClone.lua") end
+})
+secCharacter:Button({
+    Title = "Chance",
+    Callback = function() __ViperLoadModule("ViperShot.lua") end
+})
+secCharacter:Button({
+    Title = "Jane Doe",
+    Callback = function() __ViperLoadModule("ViperAxe.lua") end
+})
+secCharacter:Button({
+    Title = "Elliot",
+    Callback = function() __ViperLoadModule("ViperRush.lua") end
+})
+secCharacter:Button({
+    Title = "Shedletsky",
+    Callback = function() __ViperLoadModule("ViperSlash.lua") end
+})
+secCharacter:Button({
+    Title = "Two Time",
+    Callback = function() __ViperLoadModule("ViperStab.lua") end
+})
+secCharacter:Button({
+    Title = "Veeronica",
+    Callback = function() __ViperLoadModule("ViperSkate.lua") end
+})
+
 local ConfigManager = win.ConfigManager
 local v1prConfig = ConfigManager:CreateConfig("v1prware")
 
@@ -1084,7 +1244,7 @@ local shared = {}  -- cross-tab handles (stamina / generator) so config + Surviv
 -- ============================================================
 
 do -- tabSettings
-local tabSettings = win:Tab({ Title = "Setting", Icon = "settings" })
+local tabSettings = __ViperTab({ Title = "Setting", Icon = "settings" })
 local secInterface = tabSettings:Section({ Title = "Interface", Opened = true })
 
 -- Show Chat Logs
@@ -1398,7 +1558,7 @@ shared.timerSide_set = function(v) timerSide=v; applyTimerPos() end
 
 end -- tabSettings
 do -- tabGlobal
-local tabGlobal  = win:Tab({ Title = "Global", Icon = "globe" })
+local tabGlobal  = __ViperTab({ Title = "Global", Icon = "globe" })
 
 -- Stamina (rebuilt: writes the Sprinting module fields directly, restores originals when off)
 local secStamina = tabGlobal:Section({ Title = "Stamina", Opened = true })
@@ -2479,7 +2639,7 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
-local tabGen     = win:Tab({ Title = "Generator", Icon = "circuit-board" })
+local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
@@ -2502,7 +2662,7 @@ end -- scope
 
 end -- tabGen
 do -- tabKiller
-local tabKiller = win:Tab({ Title = "Killer", Icon = "crosshair" })
+local tabKiller = __ViperTab({ Title = "Killer", Icon = "crosshair" })
 
 -- Aimbot
 local secAimbot = tabKiller:Section({ Title = "Aimbot", Opened = true })
@@ -8155,7 +8315,7 @@ secRagingPace:Slider({
 
 end -- tabKiller
 do -- tabESP
-local tabESP = win:Tab({ Title = "ESP", Icon = "eye" })
+local tabESP = __ViperTab({ Title = "ESP", Icon = "eye" })
 
 -- ── FlexSaken ESP engine ──
 local esp = {
@@ -9064,7 +9224,7 @@ shared.clearMob = clearMob
 
 end -- tabESP
 do -- tabMusic
-local tabMusic = win:Tab({ Title = "Music", Icon = "music" })
+local tabMusic = __ViperTab({ Title = "Music", Icon = "music" })
 local secLMS   = tabMusic:Section({ Title = "LMS Music", Opened = true })
 
 local music = {
@@ -9215,7 +9375,7 @@ shared.musicFetchAsync = musicFetchAsync
 end -- tabMusic
 do -- tabSurvivor
 local _tabSurvivorOk, _tabSurvivorErr = pcall(function()
-local tabSurvivor = win:Tab({ Title = "Survivor", Icon = "user" })
+local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
@@ -10223,7 +10383,7 @@ end -- tabSurvivor
 -- KILLER TAB EXTENSIONS (ported from FlexSaken Killer)
 -- ============================================================
 do
-local tabKillerExtra = win:Tab({ Title = "Killer+", Icon = "swords" })
+local tabKillerExtra = __ViperTab({ Title = "Killer+", Icon = "swords" })
 
 local secNoli = tabKillerExtra:Section({ Title = "Noli", Opened = true })
 secNoli:Toggle({
@@ -10364,7 +10524,7 @@ end
 -- AUTO BLOCK TAB (Forsaken ViperBlock engine — full port)
 -- ============================================================
 do
-local tabAutoBlock = win:Tab({ Title = "Auto Block", Icon = "shield" })
+local tabAutoBlock = __ViperTab({ Title = "Auto Block", Icon = "shield" })
 
 -- ── Vision Cone visual state ──
 local VC = {}
@@ -11407,7 +11567,7 @@ end
 -- FONTS & THEMES TAB
 -- ============================================================
 do
-local tabFonts = win:Tab({ Title = "Fonts", Icon = "type" })
+local tabFonts = __ViperTab({ Title = "Fonts", Icon = "type" })
 local secFonts = tabFonts:Section({ Title = "Game Fonts", Opened = true })
 
 -- WindUI is commonly parented under gethui()/CoreGui, not PlayerGui.
@@ -11660,7 +11820,7 @@ end
 -- VEERONICA TAB
 -- ============================================================
 do
-local tabVee = win:Tab({ Title = "Veeronica", Icon = "sparkles" })
+local tabVee = __ViperTab({ Title = "Veeronica", Icon = "sparkles" })
 
 local secTrick = tabVee:Section({ Title = "Auto Trick", Opened = true })
 
@@ -11764,7 +11924,7 @@ end
 -- ELLIOT TAB
 -- ============================================================
 do
-local tabElliot = win:Tab({ Title = "Elliot", Icon = "zap" })
+local tabElliot = __ViperTab({ Title = "Elliot", Icon = "zap" })
 
 local secAim = tabElliot:Section({ Title = "Elliot Aimbot", Opened = true })
 secAim:Toggle({
@@ -11777,7 +11937,7 @@ end
 -- DUSEKKAR TAB (Beam Aim)
 -- ============================================================
 do
-local tabDusekkar = win:Tab({ Title = "Dusekkar", Icon = "flame" })
+local tabDusekkar = __ViperTab({ Title = "Dusekkar", Icon = "flame" })
 local secDAim = tabDusekkar:Section({ Title = "Beam Aim", Opened = true })
 
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
@@ -12072,7 +12232,7 @@ end
 -- INTERFACE TAB
 -- ============================================================
 do
-local tabInterface = win:Tab({ Title = "Interface", Icon = "scan" })
+local tabInterface = __ViperTab({ Title = "Interface", Icon = "scan" })
 local secUIFunctions = tabInterface:Section({ Title = "UI Functions", Opened = true })
 
 secUIFunctions:Button({ Title = "Close UI", Callback = function()
@@ -12505,7 +12665,7 @@ do
         if obj:IsA("Sound") then task.defer(checkCloneSound, obj) end
     end)
 
-    local tabClone = win:Tab({ Title = "007n7", Icon = "copy" })
+    local tabClone = __ViperTab({ Title = "007n7", Icon = "copy" })
     local secClone = tabClone:Section({ Title = "007n7 Auto Clone", Opened = true })
     secClone:Toggle({ Title = "Auto Clone on Sound IDs", Type = "Checkbox", Flag = "auto007Clone", Default = false,
         Callback = function(on) CloneAuto.Enabled = on; if on then scanCloneSounds(workspace) end end })
@@ -13159,7 +13319,7 @@ task.spawn(function()
 end)
 
 -- ======================= TABS =======================
-local tabMisc = win:Tab({ Title = "Misc", Icon = "wrench" })
+local tabMisc = __ViperTab({ Title = "Misc", Icon = "wrench" })
 local sQoL = tabMisc:Section({ Title = "Quality of Life", Opened = true })
 Tog(sQoL, "AutoPickup",      "Auto Pickup Items")
 Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
@@ -13173,7 +13333,7 @@ Tog(sQoL, "ShowPing",        "Show Ping", false, SetShowPing)
 local sRejoin = tabMisc:Section({ Title = "Rejoin", Opened = true })
 Btn(sRejoin, "Rejoin Server", RejoinServer)
 
-local tabVisual = win:Tab({ Title = "Visual", Icon = "eye" })
+local tabVisual = __ViperTab({ Title = "Visual", Icon = "eye" })
 local sLight = tabVisual:Section({ Title = "Lighting", Opened = true })
 Tog(sLight, "Fullbright", "Fullbright", false, SetFullbright)
 Tog(sLight, "NoShadows",  "No Shadows", false, SetNoShadows)
@@ -13190,7 +13350,7 @@ Tog(sFx, "SmallSpikes",      "Small Spikes")
 Tog(sFx, "DisableTrails",    "Disable Trails")
 Tog(sFx, "DisableFootprints","Disable Footprints")
 
-local tabMove = win:Tab({ Title = "Movement", Icon = "move" })
+local tabMove = __ViperTab({ Title = "Movement", Icon = "move" })
 local sSpeed = tabMove:Section({ Title = "Speed", Opened = true })
 Tog(sSpeed, "SpeedBoost", "Speed Boost", false, SetSpeedBoost)
 Sld(sSpeed, "SpeedValue", "Speed Extra (studs/s)", 0, 60, 10, 1)
@@ -13204,7 +13364,7 @@ Tog(sJump, "EnableJumping", "Enable Jumping", false, ApplyJumping)
 -- ============================================================
 -- TWO TIME TAB (UI-first — controls always register)
 -- ============================================================
-local tabTwoTime = win:Tab({ Title = "Two Time", Icon = "swords" })
+local tabTwoTime = __ViperTab({ Title = "Two Time", Icon = "swords" })
 
 do
     local BS = {
@@ -13725,7 +13885,7 @@ do
     end
 end
 
-local tabExtra = win:Tab({ Title = "Extra", Icon = "plus" })
+local tabExtra = __ViperTab({ Title = "Extra", Icon = "plus" })
 local sSpray = tabExtra:Section({ Title = "Sk8 / Spray", Opened = true })
 Tog(sSpray, "Sk8Control", "Sk8 Control Override")
 local sNos = tabExtra:Section({ Title = "Break Free / Pull Rope", Opened = true })
