@@ -15757,7 +15757,7 @@ do -- VB scope
         visionRange          = 13.5,
         visionAngle          = 85,
         blockDelay           = 0,
-        blockCooldown        = 0.35,
+        blockCooldown        = 0.08,
         noHDTCooldown        = false,
         hdtCooldownChecker   = false,
         soundIDs = {
@@ -16128,13 +16128,20 @@ do -- VB scope
             vb_lastBlockTick = tick()
             task.spawn(VB_BetterDetection, killerModel)
         else
-            task.delay(VB.blockDelay, function()
+            local function fireIfStillValid()
                 if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                local currentHRP = VB_GetLocalHRP()
+                if not currentHRP then return end
+                local currentPos = VB_GetKillerHRPOrQH(killerModel)
+                if not currentPos or (currentPos - currentHRP.Position).Magnitude > rangeGate then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
-            end)
+            end
+            if VB.blockDelay <= 0 then
+                fireIfStillValid()
+            else
+                task.delay(VB.blockDelay, fireIfStillValid)
+            end
         end
     end
 
@@ -16182,8 +16189,8 @@ do -- VB scope
             if not m then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
-            vb_soundCooldowns[snd] = tick() + 0.35
-            task.spawn(VB_TryBlockFromSound, m)
+            vb_soundCooldowns[snd] = tick() + 0.08
+            VB_TryBlockFromSound(m)
         end
 
         snd.Played:Connect(onPlay)
@@ -16220,7 +16227,7 @@ do -- VB scope
                     if not VB.autoBlockOn then return end
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
-                    if VB.soundIDs[id2] then task.spawn(VB_TryBlockFromSound, model) end
+                    if VB.soundIDs[id2] then VB_TryBlockFromSound(model) end
                 end)
             end)
         end
@@ -17841,6 +17848,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -18732,6 +18892,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
@@ -32076,6 +32237,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -32967,6 +33281,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
@@ -46311,6 +46626,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -47202,6 +47670,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
@@ -60546,6 +61015,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -61437,6 +62059,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
@@ -74781,6 +75404,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -75672,6 +76448,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
@@ -89016,6 +89793,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -89907,6 +90837,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
@@ -103251,6 +104182,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -104142,6 +105226,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
@@ -116298,6 +117383,159 @@ local function SetDeleteRagdolls(on)
     RagdollConnection = Folder.ChildAdded:Connect(function(c) task.defer(function() c:Destroy() end) end)
 end
 
+-- Opposite Direction Stun: locally ragdoll and nudge away from the nearest attacker.
+local OppStunToken = 0
+local OppStunActive = false
+local OppStunMotors = {}
+local OppStunInstances = {}
+local OppStunSaved = nil
+
+local function OppStunFindAttacker()
+    local origin = LocalRoot and LocalRoot.Position
+    if not origin then return nil end
+    local best, bestDist = nil, math.huge
+    local function consider(model)
+        if not model or model == LocalCharacter or not model:IsA("Model") then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local root = model:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart)
+        if not root or (hum and hum.Health <= 0) then return end
+        local d = (root.Position - origin).Magnitude
+        if d < bestDist then best, bestDist = root, d end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then consider(player.Character) end
+    end
+    if KillersFolder then
+        for _, model in ipairs(KillersFolder:GetChildren()) do consider(model) end
+    end
+    return best
+end
+
+local function OppStunIsActive()
+    local character, humanoid = LocalCharacter, LocalHumanoid
+    if not character or not humanoid then return false end
+    local function keyIsStun(name)
+        local key = string.lower(tostring(name)):gsub("[%s_%-]", "")
+        return key == "stun" or key == "stunned" or key == "isstunned"
+            or key == "stunstate" or key == "stunlocked" or key == "stunlock"
+    end
+    local function activeValue(value)
+        if typeof(value) == "boolean" then return value end
+        if typeof(value) == "number" then return value > 0 end
+        if typeof(value) == "string" then
+            local v = string.lower(value)
+            return v == "true" or v == "stunned" or v == "stun"
+        end
+        return false
+    end
+    local function inspect(instance)
+        for name, value in pairs(instance:GetAttributes()) do
+            if keyIsStun(name) and activeValue(value) then return true end
+        end
+        if instance:IsA("BoolValue") or instance:IsA("NumberValue") or instance:IsA("StringValue") then
+            if keyIsStun(instance.Name) and activeValue(instance.Value) then return true end
+        end
+        return false
+    end
+    if inspect(character) or inspect(humanoid) then return true end
+    for _, item in ipairs(character:GetDescendants()) do
+        if inspect(item) then return true end
+    end
+    if SpeedMultipliers then
+        for _, item in ipairs(SpeedMultipliers:GetDescendants()) do
+            if inspect(item) then return true end
+        end
+    end
+    return false
+end
+
+local function OppStunStopRagdoll()
+    if not OppStunActive then return end
+    OppStunActive = false
+    for _, instance in ipairs(OppStunInstances) do
+        pcall(function() instance:Destroy() end)
+    end
+    table.clear(OppStunInstances)
+    for motor, wasEnabled in pairs(OppStunMotors) do
+        pcall(function() if motor.Parent then motor.Enabled = wasEnabled end end)
+    end
+    table.clear(OppStunMotors)
+    if OppStunSaved and OppStunSaved.Humanoid then
+        local savedHumanoid = OppStunSaved.Humanoid
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.PlatformStand = OppStunSaved.PlatformStand
+                savedHumanoid.AutoRotate = OppStunSaved.AutoRotate
+                if savedHumanoid.Health > 0 then savedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end
+            end
+        end)
+    end
+    OppStunSaved = nil
+end
+
+local function OppStunStartRagdoll()
+    local character, humanoid, root = LocalCharacter, LocalHumanoid, LocalRoot
+    if OppStunActive or not character or not humanoid or not root or humanoid.Health <= 0 then return end
+    OppStunActive = true
+    OppStunSaved = { Humanoid = humanoid, PlatformStand = humanoid.PlatformStand, AutoRotate = humanoid.AutoRotate }
+    local attacker = OppStunFindAttacker()
+    local direction
+    if attacker then
+        direction = root.Position - attacker.Position
+    else
+        direction = -root.CFrame.LookVector
+    end
+    direction = Vector3.new(direction.X, 0, direction.Z)
+    if direction.Magnitude < 0.01 then direction = -root.CFrame.LookVector end
+    direction = direction.Unit
+
+    for _, motor in ipairs(character:GetDescendants()) do
+        if motor:IsA("Motor6D") and motor.Part0 and motor.Part1 then
+            local a0, a1 = Instance.new("Attachment"), Instance.new("Attachment")
+            a0.CFrame, a1.CFrame = motor.C0, motor.C1
+            a0.Parent, a1.Parent = motor.Part0, motor.Part1
+            local socket = Instance.new("BallSocketConstraint")
+            socket.Attachment0, socket.Attachment1 = a0, a1
+            socket.LimitsEnabled, socket.UpperAngle = true, 45
+            socket.TwistLimitsEnabled = true
+            socket.TwistLowerAngle, socket.TwistUpperAngle = -35, 35
+            socket.Parent = motor.Parent
+            table.insert(OppStunInstances, a0); table.insert(OppStunInstances, a1); table.insert(OppStunInstances, socket)
+            OppStunMotors[motor] = motor.Enabled
+            motor.Enabled = false
+        end
+    end
+    humanoid.PlatformStand = true
+    humanoid.AutoRotate = false
+    pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.Physics) end)
+    pcall(function()
+        root:ApplyImpulse((direction * 24 + Vector3.new(0, 5, 0)) * root.AssemblyMass)
+    end)
+end
+
+local function SetOppositeDirectionStun(on)
+    OppStunToken += 1
+    local token = OppStunToken
+    if not on then OppStunStopRagdoll(); return end
+    task.spawn(function()
+        local lastCharacter
+        while token == OppStunToken and FS.OppositeDirectionStun do
+            if LocalCharacter ~= lastCharacter then
+                OppStunStopRagdoll()
+                lastCharacter = LocalCharacter
+            end
+            local stunned = OppStunIsActive()
+            if stunned and not OppStunActive then
+                OppStunStartRagdoll()
+            elseif not stunned and OppStunActive then
+                OppStunStopRagdoll()
+            end
+            task.wait(0.05)
+        end
+        if token == OppStunToken then OppStunStopRagdoll() end
+    end)
+end
+
 local function FakeNoliStep()
     if not FS.DeleteFakeNoli or not KillersFolder then return end
     for _, m in ipairs(KillersFolder:GetChildren()) do
@@ -117189,6 +118427,7 @@ Tog(sQoL, "AutoEscape",      "Auto Escape (Nosferatu hook)")
 Tog(sQoL, "AntiSlowness",    "Anti Slowness", false, SetAntiSlowness)
 Tog(sQoL, "AntiHiddenStats", "Anti Hidden Stats", false, SetAntiHiddenStats)
 Tog(sQoL, "DeleteRagdolls",  "Delete Ragdolls", false, SetDeleteRagdolls)
+Tog(sQoL, "OppositeDirectionStun", "Opposite Direction Stun", false, SetOppositeDirectionStun)
 Tog(sQoL, "DeleteFakeNoli",  "Delete Fake Noli")
 Tog(sQoL, "DisableNoliNPC",  "Disable Noli NPC", false, function() HandleNoliNPC() end)
 Tog(sQoL, "Disable007n7NPC", "Disable 007n7 NPC", false, function() Handle007n7NPC() end)
