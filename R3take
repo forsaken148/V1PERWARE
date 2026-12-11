@@ -4243,6 +4243,53 @@ end);
 		end)
 	end)
 end)()
+
+-- Keep Guest1337 sound detection attached when the game replaces its Players/Killers folders.
+local guestWatchedKillers = setmetatable({}, { __mode = "k" })
+local function guestWatchKillers(killersFolder)
+    if not killersFolder or guestWatchedKillers[killersFolder] then return end
+    guestWatchedKillers[killersFolder] = true
+    for _, descendant in ipairs(killersFolder:GetDescendants()) do
+        if descendant:IsA("Sound") then pcall(t1.value160, descendant) end
+    end
+    killersFolder.DescendantAdded:Connect(function(descendant)
+        if descendant:IsA("Sound") then task.defer(t1.value160, descendant) end
+    end)
+    killersFolder.ChildAdded:Connect(function(child)
+        task.defer(function()
+            if not child or not child.Parent then return end
+            for _, descendant in ipairs(child:GetDescendants()) do
+                if descendant:IsA("Sound") then pcall(t1.value160, descendant) end
+            end
+        end)
+    end)
+end
+
+local function guestRefreshKillers()
+    local playersFolder = workspace:FindFirstChild("Players")
+    local killersFolder = playersFolder and playersFolder:FindFirstChild("Killers")
+    if killersFolder then guestWatchKillers(killersFolder) end
+end
+
+workspace.DescendantAdded:Connect(function(descendant)
+    if descendant.Name == "Killers" and descendant.Parent and descendant.Parent.Name == "Players" then
+        task.defer(guestWatchKillers, descendant)
+    elseif descendant:IsA("Sound") then
+        local playersFolder = workspace:FindFirstChild("Players")
+        local killersFolder = playersFolder and playersFolder:FindFirstChild("Killers")
+        if killersFolder and descendant:IsDescendantOf(killersFolder) then
+            task.defer(t1.value160, descendant)
+        end
+    end
+end)
+
+task.spawn(function()
+    while true do
+        guestRefreshKillers()
+        task.wait(1)
+    end
+end)
+
 t1.value8.CharacterAdded:Connect(function(character)
 	task.delay(0.5, function()
 		t1.value168()
@@ -14726,6 +14773,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -14809,49 +14860,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -14867,21 +14964,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -14892,7 +14997,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -19106,6 +19214,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -19161,26 +19283,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -19390,7 +19522,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -19425,10 +19557,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
@@ -29122,6 +29255,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -29205,49 +29342,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -29263,21 +29446,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -29288,7 +29479,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -33495,6 +33689,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -33550,26 +33758,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -33779,7 +33997,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -33814,10 +34032,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
@@ -43511,6 +43730,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -43594,49 +43817,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -43652,21 +43921,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -43677,7 +43954,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -47884,6 +48164,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -47939,26 +48233,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -48168,7 +48472,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -48203,10 +48507,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
@@ -57900,6 +58205,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -57983,49 +58292,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -58041,21 +58396,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -58066,7 +58429,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -62273,6 +62639,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -62328,26 +62708,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -62557,7 +62947,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -62592,10 +62982,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
@@ -72289,6 +72680,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -72372,49 +72767,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -72430,21 +72871,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -72455,7 +72904,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -76662,6 +77114,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -76717,26 +77183,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -76946,7 +77422,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -76981,10 +77457,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
@@ -86678,6 +87155,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -86761,49 +87242,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -86819,21 +87346,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -86844,7 +87379,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -91051,6 +91589,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -91106,26 +91658,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -91335,7 +91897,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -91370,10 +91932,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
@@ -101067,6 +101630,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -101150,49 +101717,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -101208,21 +101821,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -101233,7 +101854,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -105440,6 +106064,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -105495,26 +106133,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -105724,7 +106372,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -105759,10 +106407,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
@@ -114477,6 +115126,10 @@ do
         Motion = setmetatable({}, { __mode = "k" }),
         CoinToken = 0,
         ShootConn = nil,
+        ShootButton = nil,
+        AimConn = nil,
+        AimHumanoid = nil,
+        AimAutoRotate = nil,
     }
     local KillerRunSpeed = {
         Slasher = 28, c00lkidd = 28, JohnDoe = 27.25, ["1x1x1x1"] = 27, Noli = 27.5,
@@ -114560,49 +115213,95 @@ do
         return best
     end
 
+    local function chanceStopAim()
+        if Chance.AimConn then
+            pcall(function() Chance.AimConn:Disconnect() end)
+            Chance.AimConn = nil
+        end
+        local hum = Chance.AimHumanoid
+        if hum and hum.Parent and Chance.AimAutoRotate ~= nil then
+            pcall(function() hum.AutoRotate = Chance.AimAutoRotate end)
+        end
+        Chance.AimHumanoid = nil
+        Chance.AimAutoRotate = nil
+    end
+
     local function setupChanceShoot(button)
+        if not button or not button:IsA("GuiButton") then return false end
+        if Chance.ShootButton == button and Chance.ShootConn then return true end
         if Chance.ShootConn then pcall(function() Chance.ShootConn:Disconnect() end) end
+        Chance.ShootConn = nil
+        Chance.ShootButton = button
+
         Chance.ShootConn = button.Activated:Connect(function()
             if not Chance.Aim then return end
             local myChar = lp.Character
             local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
             local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
             local targetRoot = chanceNearestKillerRoot()
-            if not (root and humanoid and targetRoot) then return end
-            local autoRotate = humanoid.AutoRotate
-            humanoid.AutoRotate = false
-            local start = os.clock()
-            local conn
-            conn = svc.Run.RenderStepped:Connect(function()
-                if os.clock() - start >= 2 or not root.Parent or not targetRoot.Parent then
-                    humanoid.AutoRotate = autoRotate
-                    if conn then conn:Disconnect() end
+            if not (root and root.Parent and humanoid and humanoid.Health > 0
+                and targetRoot and targetRoot.Parent) then return end
+
+            chanceStopAim()
+            Chance.AimHumanoid = humanoid
+            Chance.AimAutoRotate = humanoid.AutoRotate
+            pcall(function() humanoid.AutoRotate = false end)
+            local started = os.clock()
+            Chance.AimConn = svc.Run.RenderStepped:Connect(function()
+                if not Chance.Aim or not root.Parent or not humanoid.Parent
+                    or humanoid.Health <= 0 or not targetRoot.Parent
+                    or os.clock() - started >= 0.65 then
+                    chanceStopAim()
                     return
                 end
-                local position = chancePredict(targetRoot)
-                root.CFrame = CFrame.lookAt(root.Position, Vector3.new(position.X, root.Position.Y, position.Z))
+                local predicted = chancePredict(targetRoot)
+                local direction = Vector3.new(predicted.X - root.Position.X, 0, predicted.Z - root.Position.Z)
+                if direction.Magnitude > 0.001 then
+                    root.CFrame = CFrame.lookAt(root.Position, root.Position + direction.Unit)
+                end
             end)
         end)
+        return true
     end
 
     local function hookChanceShoot()
         local pg = lp:FindFirstChildOfClass("PlayerGui")
-        if not pg then return end
-        local button = pg:FindFirstChild("Shoot", true)
-        if button and button:IsA("ImageButton") then setupChanceShoot(button) end
+        if not pg then return false end
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc:IsA("GuiButton") then
+                local lowerName = string.lower(desc.Name)
+                if string.find(lowerName, "shoot", 1, true) then
+                    return setupChanceShoot(desc)
+                end
+            end
+        end
+        return false
     end
 
-    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
-    if pg0 then
-        pg0.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ImageButton") and desc.Name == "Shoot" then
-                setupChanceShoot(desc)
+    local function watchChanceGui(pg)
+        if not pg then return end
+        pg.DescendantAdded:Connect(function(desc)
+            if desc:IsA("GuiButton") and string.find(string.lower(desc.Name), "shoot", 1, true) then
+                task.defer(setupChanceShoot, desc)
+            end
+        end)
+        task.spawn(function()
+            for _ = 1, 24 do
+                if hookChanceShoot() then return end
+                task.wait(0.25)
             end
         end)
     end
-    task.spawn(hookChanceShoot)
-    lp.CharacterAdded:Connect(function() task.delay(1, hookChanceShoot) end)
 
+    local pg0 = lp:FindFirstChildOfClass("PlayerGui")
+    if pg0 then watchChanceGui(pg0) end
+    lp.ChildAdded:Connect(function(child)
+        if child:IsA("PlayerGui") then watchChanceGui(child) end
+    end)
+    lp.CharacterAdded:Connect(function()
+        chanceStopAim()
+        task.delay(0.5, hookChanceShoot)
+    end)
     local function setChanceCoin(enabled)
         Chance.CoinToken += 1
         if not enabled then return end
@@ -114618,21 +115317,29 @@ do
                 local charges = reroll:FindFirstChild("Charges")
                 local n = charges and tonumber(charges.Text or charges.Value)
                 if n and n <= 0 then continue end
-                if getconnections then
-                    for _, sig in ipairs({ reroll.MouseButton1Down, reroll.MouseButton1Click, reroll.Activated }) do
-                        for _, c in ipairs(getconnections(sig)) do pcall(c.Fire, c) end
-                    end
-                end
+                local buttonName = string.lower(tostring(reroll.Name or ""))
+                local abilityName = (string.find(buttonName, "coin", 1, true) or buttonName == "flip") and "CoinFlip" or "Reroll"
+                local sent = false
                 local net = getNetwork and getNetwork()
                 if net and type(net.FireServerConnection) == "function" then
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Reroll") end)
-                    pcall(function() net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "CoinFlip") end)
+                    sent = pcall(function()
+                        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", abilityName)
+                    end)
                 end
-                local re = hbGetRemote and hbGetRemote()
-                if re then
-                    pcall(function() re:FireServer("UseActorAbility", { "Reroll" }) end)
-                    pcall(function() re:FireServer("UseActorAbility", { "CoinFlip" }) end)
+                if not sent then
+                    local re = hbGetRemote and hbGetRemote()
+                    if re then
+                        sent = pcall(function() re:FireServer("UseActorAbility", { abilityName }) end)
+                    end
                 end
+                if not sent and getconnections and reroll:IsA("GuiButton") then
+                    pcall(function()
+                        for _, connection in ipairs(getconnections(reroll.Activated)) do
+                            if connection.Function then connection.Function() end
+                        end
+                    end)
+                end
+                if sent then task.wait(0.4) end
             end
         end)
     end
@@ -114643,7 +115350,10 @@ do
     local secChance = tabSurvivor:Section({ Title = "Chance", Opened = true })
     secChance:Toggle({
         Title = "Chance Shoot Aim", Type = "Checkbox", Flag = "survChanceAim", Default = false,
-        Callback = function(on) Chance.Aim = on end
+        Callback = function(on)
+            Chance.Aim = on
+            if not on then chanceStopAim() end
+        end
     })
     secChance:Toggle({
         Title = "Anti-Bait Speed Cap", Type = "Checkbox", Flag = "survChanceAntiBait", Default = true,
@@ -118641,6 +119351,20 @@ do
             local oldFire
             oldFire = hook(BS.NetMod.FireServerConnection, function(self, connName, evType, ...)
                 local args = { ... }
+                if connName == "UseActorAbility" then
+                    local rawAbility = args[1]
+                    if type(rawAbility) == "table" then rawAbility = rawAbility[1] end
+                    if typeof(rawAbility) == "buffer" then
+                        local ok, decoded = pcall(buffer.tostring, rawAbility)
+                        rawAbility = ok and decoded or ""
+                    end
+                    local abilityName = tostring(rawAbility or ""):gsub('["%z]', ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if string.lower(abilityName) == "dagger" then
+                        BS.DaggerTimestamp = os.clock()
+                        local startDagger = shared.BS_StartDaggerBackstab
+                        if type(startDagger) == "function" then task.spawn(startDagger) end
+                    end
+                end
                 if connName == "UpdateCharacterPosition" then
                     local char = LocalPlayer.Character
                     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -118696,26 +119420,36 @@ do
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             local killer = BS_GetFirstKiller()
             local kHrp = killer and killer:FindFirstChild("HumanoidRootPart")
-            if not (char and hrp and kHrp) then return end
+            if not (char and hrp and kHrp and killer.Parent) then return end
             if (hrp.Position - kHrp.Position).Magnitude > BS.DaggerRange then return end
 
             BS.DaggerBackstabActive = true
             local query = char:FindFirstChild("QueryHitbox", true)
             local oldQueryCF = query and query:IsA("BasePart") and query.CFrame or nil
             local started = os.clock()
-            while BS.DaggerBackstab and char.Parent and kHrp.Parent and os.clock() - started < 0.55 do
-                local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
-                local velocity = kHrp.AssemblyLinearVelocity
-                local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
-                local behind = predicted * CFrame.new(0, 0, math.clamp(BS.BehindStuds, 1, 15))
-                BS.DaggerCF = behind
-                if query and query.Parent then query.CFrame = behind end
-                RunService.Heartbeat:Wait()
+            local ok, err = pcall(function()
+                while BS.DaggerBackstab and LocalPlayer.Character == char
+                    and char.Parent and killer.Parent and kHrp.Parent
+                    and os.clock() - started < 0.65 do
+                    local pingLead = math.clamp(BS_GetPing() / 1000, 0, 0.18)
+                    local velocity = kHrp.AssemblyLinearVelocity
+                    local predicted = kHrp.CFrame + Vector3.new(velocity.X, 0, velocity.Z) * pingLead
+                    local behindDistance = math.clamp(tonumber(BS.BehindStuds) or 5.5, 1, 15)
+                    local behindPosition = (predicted * CFrame.new(0, 0, behindDistance)).Position
+                    local behind = CFrame.lookAt(behindPosition, predicted.Position)
+                    BS.DaggerCF = behind
+                    if query and query.Parent then query.CFrame = behind end
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+            if query and query.Parent and oldQueryCF then
+                pcall(function() query.CFrame = oldQueryCF end)
             end
-            if query and query.Parent and oldQueryCF then query.CFrame = oldQueryCF end
             BS.DaggerCF = nil
             BS.DaggerBackstabActive = false
+            if not ok then bsDbg("dagger backstab stopped: " .. tostring(err)) end
         end
+        shared.BS_StartDaggerBackstab = BS_StartDaggerBackstab
 
         local function BS_RunPlaceSequence()
             if not BS.Enabled or BS.Running then return end
@@ -118925,7 +119659,7 @@ do
             PA_Anims["rbxassetid://" .. id] = true
             PA_Anims[id] = true
         end
-        local PA_Conn
+        local PA_Conn, PA_AnimConn
         local function PA_Stop()
             if PA_Conn then PA_Conn:Disconnect(); PA_Conn = nil end
         end
@@ -118960,10 +119694,11 @@ do
         end
         local function PA_HookAnimations()
             PA_Stop()
+            if PA_AnimConn then PA_AnimConn:Disconnect(); PA_AnimConn = nil end
             if not LocalHumanoid then return end
-            LocalHumanoid.AnimationPlayed:Connect(function(track)
-                local anim = track.Animation; if not anim then return end
-                local raw = anim.AnimationId
+            PA_AnimConn = LocalHumanoid.AnimationPlayed:Connect(function(track)
+                local anim = track and track.Animation; if not anim then return end
+                local raw = tostring(anim.AnimationId or "")
                 local id = raw:match("%d+")
                 if (PA_Anims[raw] or (id and PA_Anims[id])) and FS.PunchAimbot then
                     PA_Start()
