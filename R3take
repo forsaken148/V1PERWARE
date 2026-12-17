@@ -1,3 +1,15 @@
+local function addKillerAutomationControls(section)
+    section:Toggle({ Title="Auto Play Killer — Sprint & Attack", Type="Checkbox", Flag="autoPlayKillerOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoPlayKiller then _G.__V1PR_SetAutoPlayKiller(on) end end) end })
+    section:Toggle({ Title="Freeze Hitbox", Type="Checkbox", Flag="freezeHitboxOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetFreezeHitbox then _G.__V1PR_SetFreezeHitbox(on) end end) end })
+end
+
+local function addSurvivorGearControls(section)
+    section:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- V1PRWARE - Complete Final Version with Error Flashing
 print("v1prware loading...")
 
@@ -1032,9 +1044,10 @@ local __viperAllowedSections = {
     Survivor = {
         ["Shedletsky"] = false,
         ["Veeronica"] = false,
-        ["Chance"] = true,
-        ["Two Time"] = true,
+        ["Chance"] = false,
+        ["Two Time"] = false,
         ["Jane Doe"] = false,
+        ["Gear"] = true,
     },
 }
 local __viperHiddenTabs = {
@@ -4939,6 +4952,17 @@ hitboxBlockSection:Toggle({
         end)
     end
 })
+hitboxBlockSection:Toggle({
+    Title = "Show Hitbox",
+    Type = "Checkbox",
+    Default = false,
+    Callback = function(enabled)
+        pcall(function()
+            if _G.__VB then _G.__VB.hitboxShowOnly = enabled end
+            if shared.SetHitboxShowOnly then shared.SetHitboxShowOnly(enabled) end
+        end)
+    end
+})
 hitboxBlockSection:Slider({
     Title = "Hitbox Width (X)", Step = 0.5,
     Value = { Min = 1, Max = 18, Default = 5 },
@@ -5496,6 +5520,10 @@ local function freezeHitboxDisable()
     if not freezeHitbox.enabled and not freezeHitbox.part then return end
     freezeHitbox.enabled = false
     freezeHitboxRestore()
+end
+
+_G.__V1PR_SetFreezeHitbox = function(enabled)
+    if enabled then freezeHitboxEnable() else freezeHitboxDisable() end
 end
 
 freezeHitbox.characterAdded = t1.value8.CharacterAdded:Connect(function()
@@ -8692,6 +8720,7 @@ lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSp
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -15364,6 +15393,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -16141,15 +16178,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -17595,7 +17626,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -17603,7 +17634,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -17638,7 +17670,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
@@ -21787,7 +21820,7 @@ end
 
 -- ViperShot: keep the shared source dependencies, but expose only this source's assigned UI.
 local __viperAllowedTabs = {['Survivor']=true}
-local __viperAllowedSections = {['Survivor'] = {['Chance']=true, ['Two Time']=true}}
+local __viperAllowedSections = {['Survivor'] = {['Chance']=true}}
 local __viperDummy
 __viperDummy = setmetatable({}, { __index = function() return function() return __viperDummy end end })
 local function __ViperTab(config)
@@ -23832,6 +23865,7 @@ lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSp
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -30504,6 +30538,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -31281,15 +31323,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -32731,7 +32767,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -32739,7 +32775,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -32774,7 +32811,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
@@ -38968,6 +39006,7 @@ lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSp
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -45640,6 +45679,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -46417,15 +46464,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -47867,7 +47908,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -47875,7 +47916,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -47910,7 +47952,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
@@ -54104,6 +54147,7 @@ lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSp
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -60776,6 +60820,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -61553,15 +61605,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -63003,7 +63049,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -63011,7 +63057,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -63046,7 +63093,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
@@ -69240,6 +69288,7 @@ lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSp
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -75912,6 +75961,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -76689,15 +76746,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -78139,7 +78190,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -78147,7 +78198,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -78182,7 +78234,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
@@ -82331,7 +82384,7 @@ end
 
 -- ViperStab: keep the shared source dependencies, but expose only this source's assigned UI.
 local __viperAllowedTabs = {['Survivor']=true}
-local __viperAllowedSections = {['Survivor'] = {['Two Time']=true, ['Chance']=true}}
+local __viperAllowedSections = {['Survivor'] = {['Two Time']=true}}
 local __viperDummy
 __viperDummy = setmetatable({}, { __index = function() return function() return __viperDummy end end })
 local function __ViperTab(config)
@@ -84376,6 +84429,7 @@ lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSp
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -91048,6 +91102,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -91825,15 +91887,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -93275,7 +93331,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -93283,7 +93339,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -93318,7 +93375,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
@@ -99512,6 +99570,7 @@ lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSp
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -106184,6 +106243,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -106961,15 +107028,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -108411,7 +108472,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -108419,7 +108480,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -108454,7 +108516,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
@@ -114099,13 +114162,99 @@ task.spawn(function()
     end
 end)
 
+_G.__V1PR_SetAutoPlayKiller = function(enabled)
+    autoPlayKiller.Enabled = enabled and true or false
+    if not autoPlayKiller.Enabled then
+        autoPlayStopMovement()
+        autoPlayKiller.Target = nil
+    end
+end
+_G.__V1PR_AutoPlayKillerState = autoPlayKiller
+
+-- Auto Get Gear: teleport to unowned gear pickups and trigger their prompt.
+local autoGetGearEnabled, autoGetGearBusy = false, false
+local autoGetGearSeen = {}
+local function autoGetGearRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+local function autoGetGearOwned(name)
+    local character = lp and lp.Character
+    local backpack = lp and lp:FindFirstChildOfClass("Backpack")
+    return (character and character:FindFirstChild(name)) or (backpack and backpack:FindFirstChild(name))
+end
+local function autoGetGearCandidate(prompt)
+    local node, item = prompt and prompt.Parent, nil
+    while node and node ~= svc.WS do
+        if node:IsA("Tool") then item = node; break end
+        if node:IsA("Model") and node.Name:lower():find("gear", 1, true) then item = node end
+        node = node.Parent
+    end
+    if not item then return nil end
+    local part = item:IsA("BasePart") and item or item:FindFirstChild("Handle")
+        or item:FindFirstChild("ItemRoot", true) or item.PrimaryPart
+        or item:FindFirstChildWhichIsA("BasePart", true)
+    if not part then return nil end
+    return item, part
+end
+local function autoGetGearCollect(prompt)
+    if not (prompt and prompt.Parent and prompt.Enabled) then return false end
+    return pcall(function()
+        if typeof(fireproximityprompt) == "function" then
+            fireproximityprompt(prompt)
+        else
+            prompt:InputHoldBegin()
+            task.wait(math.max(0.1, prompt.HoldDuration or 0))
+            if prompt and prompt.Parent then prompt:InputHoldEnd() end
+        end
+    end)
+end
+_G.__V1PR_SetAutoGetGear = function(enabled) autoGetGearEnabled = enabled and true or false end
+task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if autoGetGearEnabled and not autoGetGearBusy then
+            autoGetGearBusy = true
+            pcall(function()
+                local root, character = autoGetGearRoot()
+                local hum = character and character:FindFirstChildOfClass("Humanoid")
+                if not root or not hum or hum.Health <= 0 then return end
+                local bestPrompt, bestItem, bestPart, bestDistance
+                for _, obj in ipairs(svc.WS:GetDescendants()) do
+                    if obj:IsA("ProximityPrompt") and obj.Enabled then
+                        local item, part = autoGetGearCandidate(obj)
+                        if item and part and not autoGetGearOwned(item.Name) and not autoGetGearSeen[item] then
+                            local d = (part.Position - root.Position).Magnitude
+                            if not bestDistance or d < bestDistance then
+                                bestPrompt, bestItem, bestPart, bestDistance = obj, item, part, d
+                            end
+                        end
+                    end
+                end
+                if bestPrompt and bestItem and bestPart then
+                    root.CFrame = bestPart.CFrame * CFrame.new(0, 2.5, 0)
+                    task.wait(0.25)
+                    autoGetGearCollect(bestPrompt)
+                    task.wait(0.65)
+                    autoGetGearSeen[bestItem] = true
+                else
+                    for item in pairs(autoGetGearSeen) do
+                        if not item or not item.Parent then autoGetGearSeen[item] = nil end
+                    end
+                end
+            end)
+            autoGetGearBusy = false
+        end
+    end
+end)
+
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
-secKillerAbilities:Toggle({ Title="Auto Play Killer — Sprint & Attack", Type="Checkbox", Flag="autoPlayKillerOn", Default=false, Callback=function(on) pcall(function() autoPlayKiller.Enabled=on; if not on then autoPlayStopMovement(); autoPlayKiller.Target=nil end end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — WSO Legit Body Aim", Type="Checkbox", Flag="coolkidWSOLegitBodyAim", Default=false, Callback=function(on) pcall(ckSetBodyAimEnabled,on) end })
 secKillerAbilities:Slider({ Title="c00lkidd Body Aim Range", Flag="coolkidWSOAimRange", Step=5, Value={Min=15,Max=250,Default=120}, Callback=function(v) pcall(function() ckAimConfig.MAX_RANGE=v end) end })
 secKillerAbilities:Slider({ Title="c00lkidd Body Aim Smoothness", Flag="coolkidWSOAimSmooth", Step=0.05, Value={Min=0.1,Max=1,Default=0.85}, Callback=function(v) pcall(function() ckAimConfig.STEER_SMOOTHNESS=v end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
+addKillerAutomationControls(secKillerAbilities)
 
 -- ============================================================
 -- NOSFERATU SECTION
@@ -120778,6 +120927,14 @@ local tabSurvivor = __ViperTab({ Title = "Survivor", Icon = "user" })
 
 -- Generator controls are consolidated in the Generator tab.
 
+local secGear = tabSurvivor:Section({ Title = "Gear", Opened = true })
+if type(addSurvivorGearControls) == "function" then
+    pcall(addSurvivorGearControls, secGear)
+else
+    secGear:Toggle({ Title="Auto Get Gear — Teleport & Pickup", Type="Checkbox", Flag="autoGetGearOn", Default=false,
+        Callback=function(on) pcall(function() if _G.__V1PR_SetAutoGetGear then _G.__V1PR_SetAutoGetGear(on) end end) end })
+end
+
 -- Shedletsky Auto Slash
 local secShedletsky = tabSurvivor:Section({ Title = "Shedletsky", Opened = true })
 local shedAutoSlash = { Enabled = false, Range = 14, Cooldown = 0.75, LastFire = 0, Busy = false }
@@ -121555,15 +121712,9 @@ do
 
     -- Wire into whatever WindUI survivor tab is present
     local function tryWire()
-        local ok, tab = pcall(function()
-            return __ViperTab and __ViperTab({ Title = "Survivor", Icon = "user" })
-        end)
-        if not ok or not tab then return false end
-        local secChance = tab:Section({ Title = "Chance", Opened = true })
-        local secTwo = tab:Section({ Title = "Two Time", Opened = true })
-        setupChanceUI(secChance)
-        setupTwoTimeUI(secTwo)
-        return true
+        -- Main V1PRWARE Survivor tab no longer hosts Chance silent aim / Two Time backstab.
+        -- Those stay in ViperShot / ViperStab character modules only.
+        return false
     end
 
     -- Immediate wire for current window context
@@ -123005,7 +123156,7 @@ do -- VB scope
     end
 
     local function VB_HitboxBlockTrigger(killerModel)
-        if not VB.hitboxBlockOn or not killerModel or not killerModel.Parent then return end
+        if not ((VB.hitboxBlockOn or VB.hitboxShowOnly) and killerModel and killerModel.Parent) then return end
         vb_hitboxKiller = killerModel
         vb_hitboxUntil = tick() + math.clamp(VB.hitboxVisualDuration, 0.05, 1)
     end
@@ -123013,7 +123164,8 @@ do -- VB scope
     -- M1 hitbox visualization and overlap-based auto block. The box follows
     -- the killer's QueryHitbox/HRP during the short attack window.
     svc.Run.RenderStepped:Connect(function()
-        if not VB.hitboxBlockOn or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
+        local hbActive = VB.hitboxBlockOn or VB.hitboxShowOnly
+        if not hbActive or tick() > vb_hitboxUntil or not vb_hitboxKiller or not vb_hitboxKiller.Parent then
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
             return
         end
@@ -123048,7 +123200,8 @@ do -- VB scope
         vb_hitboxPart.CFrame = boxCF
 
         local myHRP = VB_GetLocalHRP()
-        if myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
+        -- Auto-block only when Enable Hitbox Block is on; Show Hitbox is visual-only.
+        if VB.hitboxBlockOn and myHRP and tick() - vb_hitboxLastBlock >= math.max(VB.blockCooldown, 0.05) and VB_BlockReady() then
             local localPos = boxCF:PointToObjectSpace(myHRP.Position)
             local half = size * 0.5
             if math.abs(localPos.X) <= half.X and math.abs(localPos.Y) <= half.Y and math.abs(localPos.Z) <= half.Z then
