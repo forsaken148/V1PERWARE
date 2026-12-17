@@ -17100,6 +17100,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -17718,7 +17719,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -17760,7 +17761,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then VB_TryBlockFromSound(model) end
                     end
                 end)
@@ -17968,12 +17969,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -17999,6 +18021,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
@@ -32245,6 +32268,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -32859,7 +32883,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -32901,7 +32925,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then task.spawn(VB_TryBlockFromSound, model) end
                     end
                 end)
@@ -33109,12 +33133,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -33140,6 +33185,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
@@ -47386,6 +47432,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -48000,7 +48047,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -48042,7 +48089,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then task.spawn(VB_TryBlockFromSound, model) end
                     end
                 end)
@@ -48250,12 +48297,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -48281,6 +48349,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
@@ -62527,6 +62596,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -63141,7 +63211,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -63183,7 +63253,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then task.spawn(VB_TryBlockFromSound, model) end
                     end
                 end)
@@ -63391,12 +63461,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -63422,6 +63513,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
@@ -77668,6 +77760,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -78282,7 +78375,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -78324,7 +78417,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then task.spawn(VB_TryBlockFromSound, model) end
                     end
                 end)
@@ -78532,12 +78625,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -78563,6 +78677,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
@@ -92809,6 +92924,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -93423,7 +93539,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -93465,7 +93581,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then task.spawn(VB_TryBlockFromSound, model) end
                     end
                 end)
@@ -93673,12 +93789,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -93704,6 +93841,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
@@ -107950,6 +108088,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -108564,7 +108703,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -108606,7 +108745,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then task.spawn(VB_TryBlockFromSound, model) end
                     end
                 end)
@@ -108814,12 +108953,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -108845,6 +109005,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
@@ -122634,6 +122795,7 @@ do -- VB scope
     local VB = {
         autoBlockOn          = false,
         hitboxBlockOn        = false,
+        hitboxShowOnly       = false,
         hitboxX              = 5,
         hitboxY              = 5,
         hitboxZ              = 7,
@@ -123248,7 +123410,7 @@ do -- VB scope
         local function onPlay()
             local m = resolveKiller()
             if not m then return end
-            if VB.hitboxBlockOn then VB_HitboxBlockTrigger(m) end
+            if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(m) end
             if not VB.autoBlockOn then return end
             local cd = vb_soundCooldowns[snd]
             if cd and tick() < cd then return end
@@ -123290,7 +123452,7 @@ do -- VB scope
                     local anim2 = track and track.Animation; if not anim2 then return end
                     local id2 = tostring(anim2.AnimationId or ""):match("%d+"); if not id2 then return end
                     if VB.soundIDs[id2] then
-                        if VB.hitboxBlockOn then VB_HitboxBlockTrigger(model) end
+                        if VB.hitboxBlockOn or VB.hitboxShowOnly then VB_HitboxBlockTrigger(model) end
                         if VB.autoBlockOn then task.spawn(VB_TryBlockFromSound, model) end
                     end
                 end)
@@ -123498,12 +123660,33 @@ do -- VB scope
 
     function SetHitboxBlock(enabled)
         VB.hitboxBlockOn = enabled and true or false
-        if not VB.hitboxBlockOn then
+        if VB.hitboxBlockOn or VB.hitboxShowOnly then
+            VB_EnsureKillerWatch()
+        elseif not VB.hitboxBlockOn and not VB.hitboxShowOnly then
             vb_hitboxUntil = 0
             vb_hitboxKiller = nil
             if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
-        else
+        end
+    end
+
+    function SetHitboxShowOnly(enabled)
+        VB.hitboxShowOnly = enabled and true or false
+        if VB.hitboxShowOnly or VB.hitboxBlockOn then
             VB_EnsureKillerWatch()
+            -- Hook existing killers so M1 sound/anim can trigger preview immediately.
+            local kf = VB_GetKillersFolder()
+            if kf then
+                for _, c in ipairs(kf:GetChildren()) do
+                    if c:IsA("Model") then
+                        pcall(VB_HookKillerModel, c)
+                        pcall(LB_HookAnim, c)
+                    end
+                end
+            end
+        else
+            vb_hitboxUntil = 0
+            vb_hitboxKiller = nil
+            if vb_hitboxPart then vb_hitboxPart:Destroy(); vb_hitboxPart = nil end
         end
     end
 
@@ -123529,6 +123712,7 @@ end -- VB scope
 
 shared.SetAutoBlock = SetAutoBlock
 shared.SetHitboxBlock = SetHitboxBlock
+shared.SetHitboxShowOnly = SetHitboxShowOnly
 
 -- ── Auto Block UI (WindUI) ──
 local _VB = _G.__VB
