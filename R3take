@@ -4919,6 +4919,52 @@ local t13 = {
 
 v423.Input(v423, t13)
 
+-- Hitbox Block tab: positioned directly beneath Sentinel in Viperblock.
+local hitboxBlockTab = t1.value17:Tab({
+    Title = "Hitbox Block",
+    Icon = "shield-check"
+})
+local hitboxBlockSection = hitboxBlockTab:Section({
+    Title = "M1 Hitbox Auto Block",
+    Opened = true
+})
+hitboxBlockSection:Toggle({
+    Title = "Enable Hitbox Block",
+    Type = "Checkbox",
+    Default = false,
+    Callback = function(enabled)
+        pcall(function()
+            if _G.__VB then _G.__VB.hitboxBlockOn = enabled end
+            if shared.SetHitboxBlock then shared.SetHitboxBlock(enabled) end
+        end)
+    end
+})
+hitboxBlockSection:Slider({
+    Title = "Hitbox Width (X)", Step = 0.5,
+    Value = { Min = 1, Max = 18, Default = 5 },
+    Callback = function(v) pcall(function() if _G.__VB then _G.__VB.hitboxX = v end end) end
+})
+hitboxBlockSection:Slider({
+    Title = "Hitbox Height (Y)", Step = 0.5,
+    Value = { Min = 1, Max = 18, Default = 5 },
+    Callback = function(v) pcall(function() if _G.__VB then _G.__VB.hitboxY = v end end) end
+})
+hitboxBlockSection:Slider({
+    Title = "Hitbox Depth (Z)", Step = 0.5,
+    Value = { Min = 1, Max = 24, Default = 7 },
+    Callback = function(v) pcall(function() if _G.__VB then _G.__VB.hitboxZ = v end end) end
+})
+hitboxBlockSection:Slider({
+    Title = "Forward Offset", Step = 0.25,
+    Value = { Min = -4, Max = 8, Default = 0 },
+    Callback = function(v) pcall(function() if _G.__VB then _G.__VB.hitboxForwardOffset = v end end) end
+})
+hitboxBlockSection:Slider({
+    Title = "Visual Duration (s)", Step = 0.05,
+    Value = { Min = 0.05, Max = 1, Default = 0.28 },
+    Callback = function(v) pcall(function() if _G.__VB then _G.__VB.hitboxVisualDuration = v end end) end
+})
+
 local v455 = t1.value17:Tab({
 	Title = "Lineblock",
 	Icon = "minus"
@@ -8083,11 +8129,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -17190,14 +17383,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -17329,6 +17535,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -17351,8 +17559,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -17408,10 +17616,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -17615,7 +17832,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -17629,6 +17847,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -23050,11 +23269,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -32157,14 +32523,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -32296,6 +32675,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -32318,8 +32699,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -32331,9 +32712,12 @@ do -- VB scope
             task.spawn(VB_BetterDetection, killerModel)
         else
             task.delay(VB.blockDelay, function()
-                if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                if not VB.autoBlockOn then return end
+                -- Re-check live positions after the delay; the target may have moved out
+                -- of range or turned away since the sound/animation was detected.
+                local liveMyHRP = VB_GetLocalHRP()
+                if not VB_ValidAutoBlockTarget(killerModel, liveMyHRP) then return end
+                if not VB_BlockReady() then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
             end)
@@ -32368,10 +32752,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -32575,7 +32968,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -32589,6 +32983,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -38010,11 +38405,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -47117,14 +47659,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -47256,6 +47811,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -47278,8 +47835,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -47291,9 +47848,12 @@ do -- VB scope
             task.spawn(VB_BetterDetection, killerModel)
         else
             task.delay(VB.blockDelay, function()
-                if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                if not VB.autoBlockOn then return end
+                -- Re-check live positions after the delay; the target may have moved out
+                -- of range or turned away since the sound/animation was detected.
+                local liveMyHRP = VB_GetLocalHRP()
+                if not VB_ValidAutoBlockTarget(killerModel, liveMyHRP) then return end
+                if not VB_BlockReady() then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
             end)
@@ -47328,10 +47888,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -47535,7 +48104,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -47549,6 +48119,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -52970,11 +53541,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -62077,14 +62795,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -62216,6 +62947,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -62238,8 +62971,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -62251,9 +62984,12 @@ do -- VB scope
             task.spawn(VB_BetterDetection, killerModel)
         else
             task.delay(VB.blockDelay, function()
-                if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                if not VB.autoBlockOn then return end
+                -- Re-check live positions after the delay; the target may have moved out
+                -- of range or turned away since the sound/animation was detected.
+                local liveMyHRP = VB_GetLocalHRP()
+                if not VB_ValidAutoBlockTarget(killerModel, liveMyHRP) then return end
+                if not VB_BlockReady() then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
             end)
@@ -62288,10 +63024,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -62495,7 +63240,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -62509,6 +63255,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -67930,11 +68677,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -77037,14 +77931,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -77176,6 +78083,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -77198,8 +78107,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -77211,9 +78120,12 @@ do -- VB scope
             task.spawn(VB_BetterDetection, killerModel)
         else
             task.delay(VB.blockDelay, function()
-                if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                if not VB.autoBlockOn then return end
+                -- Re-check live positions after the delay; the target may have moved out
+                -- of range or turned away since the sound/animation was detected.
+                local liveMyHRP = VB_GetLocalHRP()
+                if not VB_ValidAutoBlockTarget(killerModel, liveMyHRP) then return end
+                if not VB_BlockReady() then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
             end)
@@ -77248,10 +78160,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -77455,7 +78376,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -77469,6 +78391,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -82890,11 +83813,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -91997,14 +93067,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -92136,6 +93219,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -92158,8 +93243,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -92171,9 +93256,12 @@ do -- VB scope
             task.spawn(VB_BetterDetection, killerModel)
         else
             task.delay(VB.blockDelay, function()
-                if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                if not VB.autoBlockOn then return end
+                -- Re-check live positions after the delay; the target may have moved out
+                -- of range or turned away since the sound/animation was detected.
+                local liveMyHRP = VB_GetLocalHRP()
+                if not VB_ValidAutoBlockTarget(killerModel, liveMyHRP) then return end
+                if not VB_BlockReady() then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
             end)
@@ -92208,10 +93296,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -92415,7 +93512,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -92429,6 +93527,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -97850,11 +98949,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -106957,14 +108203,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -107096,6 +108355,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -107118,8 +108379,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -107131,9 +108392,12 @@ do -- VB scope
             task.spawn(VB_BetterDetection, killerModel)
         else
             task.delay(VB.blockDelay, function()
-                if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                if not VB.autoBlockOn then return end
+                -- Re-check live positions after the delay; the target may have moved out
+                -- of range or turned away since the sound/animation was detected.
+                local liveMyHRP = VB_GetLocalHRP()
+                if not VB_ValidAutoBlockTarget(killerModel, liveMyHRP) then return end
+                if not VB_BlockReady() then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
             end)
@@ -107168,10 +108432,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -107375,7 +108648,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -107389,6 +108663,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -111831,11 +113106,158 @@ end
 
 shared.gen = { solver = MinigameSolver, config = GenConfig, setEnabled = genSetEnabled }
 
+-- Auto Farm Generator: reuses the original Auto Generator minigame solver above.
+local autoFarmGenerator = false
+local autoFarmThread = nil
+local autoFarmOriginalCFrame = nil
+
+local function getFarmGeneratorFolder()
+    local map = svc.WS:FindFirstChild("Map")
+    local ingame = map and map:FindFirstChild("Ingame")
+    return ingame
+end
+
+local function getFarmGeneratorPart(generator)
+    if not generator then return nil end
+    if generator:IsA("BasePart") then return generator end
+    if generator:IsA("Model") then
+        if generator.PrimaryPart then return generator.PrimaryPart end
+        return generator:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getFarmRoot()
+    local character = lp and lp.Character
+    return character and character:FindFirstChild("HumanoidRootPart"), character
+end
+
+local function listFarmGenerators()
+    local folder = getFarmGeneratorFolder()
+    local result = {}
+    if not folder then return result end
+    for _, obj in ipairs(folder:GetDescendants()) do
+        if obj.Name == "Generator" and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            local part = getFarmGeneratorPart(obj)
+            if part and obj.Parent then
+                local progress = 0
+                for _, attr in ipairs({"Progress", "Charge", "GeneratorProgress", "RepairProgress", "CurrentProgress"}) do
+                    local value = tonumber(obj:GetAttribute(attr))
+                    if value then
+                        if value >= 0 and value <= 1 then value = value * 100 end
+                        progress = math.max(progress, math.clamp(value, 0, 100))
+                    end
+                end
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if (child.Name == "Progress" or child.Name == "GeneratorProgress"
+                        or child.Name == "RepairProgress" or child.Name == "CurrentProgress")
+                        and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+                        local value = tonumber(child.Value)
+                        if value then
+                            if value >= 0 and value <= 1 then value = value * 100 end
+                            progress = math.max(progress, math.clamp(value, 0, 100))
+                        end
+                    end
+                end
+                if progress < 100 then
+                    table.insert(result, {object = obj, part = part, progress = progress})
+                end
+            end
+        end
+    end
+    return result
+end
+
+local function setAutoFarmGenerator(enabled)
+    autoFarmGenerator = enabled
+    if not enabled then
+        if MinigameSolver then
+            MinigameSolver.AutoEnabled = false
+            MinigameSolver.Generation += 1
+        end
+        local root = getFarmRoot()
+        if root and autoFarmOriginalCFrame then
+            pcall(function() root.CFrame = autoFarmOriginalCFrame end)
+        end
+        autoFarmOriginalCFrame = nil
+        return
+    end
+
+    if not MinigameSolver then
+        autoFarmGenerator = false
+        Notify("Auto Farm Generator", "Original Auto Generator solver is unavailable", 5)
+        return
+    end
+
+    local root = getFarmRoot()
+    if root and not autoFarmOriginalCFrame then
+        autoFarmOriginalCFrame = root.CFrame
+    end
+
+    -- Enable the already-existing solver; do not duplicate or replace its minigame logic.
+    MinigameSolver.AutoEnabled = true
+    MinigameSolver.Enabled = true
+    task.spawn(function()
+        if not installMinigameHooks or not installMinigameHooks() then
+            pcall(loadGeneratorModules)
+            if installMinigameHooks then pcall(installMinigameHooks) end
+        end
+        while autoFarmGenerator do
+            local currentRoot, character = getFarmRoot()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not currentRoot or not humanoid or humanoid.Health <= 0 then
+                task.wait(0.5)
+            else
+                local generators = listFarmGenerators()
+                table.sort(generators, function(a, b)
+                    return (a.part.Position - currentRoot.Position).Magnitude
+                        < (b.part.Position - currentRoot.Position).Magnitude
+                end)
+                local target = generators[1]
+                if not target then
+                    task.wait(1)
+                else
+                    -- Move the character to the generator; the game's own interaction
+                    -- opens the minigame, which is solved by the original Auto Generator.
+                    local destination = target.part.CFrame * CFrame.new(0, 2.5, 0)
+                    pcall(function()
+                        currentRoot.CFrame = destination
+                    end)
+                    task.wait(1.25)
+                    local started = os.clock()
+                    local lastProgress = target.progress
+                    while autoFarmGenerator and target.object.Parent and os.clock() - started < 35 do
+                        task.wait(0.5)
+                        local remaining = listFarmGenerators()
+                        local stillIncomplete = false
+                        for _, item in ipairs(remaining) do
+                            if item.object == target.object then
+                                stillIncomplete = true
+                                if item.progress > lastProgress then lastProgress = item.progress end
+                                break
+                            end
+                        end
+                        if not stillIncomplete then break end
+                        -- If the minigame did not open, re-position once without repeatedly
+                        -- forcing movement while the solver is active.
+                        if os.clock() - started > 5 and not MinigameSolver.Installed then
+                            break
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+        end
+    end)
+end
+
 local tabGen     = __ViperTab({ Title = "Generator", Icon = "circuit-board" })
 local secGenAuto = tabGen:Section({ Title = "Auto Solve", Opened = true })
 
 secGenAuto:Toggle({ Title = "Auto Generator", Type = "Checkbox", Flag = "flowOn", Default = false,
     Callback = function(on) pcall(genSetEnabled, on) end })
+secGenAuto:Toggle({ Title = "Auto Farm Generator", Type = "Checkbox", Flag = "autoFarmGenerator", Default = false,
+    Callback = function(on) pcall(setAutoFarmGenerator, on) end })
 local secGenESP = tabGen:Section({ Title = "Generator ESP", Opened = true })
 secGenESP:Toggle({ Title = "Show Generator Progress ESP", Type = "Checkbox", Flag = "espGenerators", Default = true,
     Callback = function(on) pcall(function() if shared.setGeneratorESP then shared.setGeneratorESP(on) end end) end })
@@ -112200,6 +113622,289 @@ svc.Run.RenderStepped:Connect(function(dt)
     end)
 end)
 
+-- c00lkidd Walkspeed Override Legit Body Aim
+-- Integrated into the Killer tab's c00lkidd features.
+local ckPrevUnload = rawget(_G, "__COOLKID_WSO_AIM_UNLOAD")
+if type(ckPrevUnload) == "function" then pcall(ckPrevUnload) end
+
+local ckWorkspace = game:GetService("Workspace")
+local ckPlayers = game:GetService("Players")
+local ckRunService = game:GetService("RunService")
+local ckReplicatedStorage = game:GetService("ReplicatedStorage")
+local ckStats = game:GetService("Stats")
+local ckLocalPlayer = lp or ckPlayers.LocalPlayer
+local CK_AIM_STEP = "CoolkidWSO_LegitBodyAim"
+local ckClock, ckClamp, ckMax, ckExp = os.clock, math.clamp, math.max, math.exp
+local ckV3, ckZero = Vector3.new, Vector3.zero
+local ckLookAt = CFrame.lookAt
+local CK_RAY_LOS, CK_RAY_WALL = ckV3(0,1.2,0), ckV3(0,1,0)
+local CK_DEFAULT_LOOK = ckV3(0,0,-1)
+
+local ckAimConfig = {
+    ENABLED = false,
+    MAX_RANGE = 120,
+    STEER_SMOOTHNESS = 0.85,
+    PING_WEIGHT = 1,
+    MAX_LEAD_SEC = 0.75,
+    STATIONARY_SPEED_THRESHOLD = 1.8,
+    WALL_CLAMP_PREDICT = true,
+}
+local ckAimActive = true
+local ckAimConns, ckCharConns = {}, {}
+local ckWsoSpec = {
+    speed = 90, windup = 0.5,
+    startIds = { ["98456918873918"] = true },
+    loopIds = { ["106776364623742"] = true },
+    stopIds = {},
+}
+local ckAimState = {
+    aimBound=false, rotLocked=false, startedAt=0, deadlineAt=0,
+    boundChar=nil, boundHrp=nil, boundHum=nil,
+    lockedTarget=nil, lockedHrp=nil, lockedHum=nil,
+    smoothedVel=ckZero, lastVelDir=nil, cachedPing=0.05, lastPingAt=0,
+}
+local ckLosParams = RaycastParams.new()
+ckLosParams.FilterType = Enum.RaycastFilterType.Exclude
+ckLosParams.IgnoreWater = true
+ckLosParams.RespectCanCollide = true
+
+local function ckClearConnections(list)
+    for i=#list,1,-1 do
+        local conn=list[i]; list[i]=nil
+        if conn and conn.Connected then conn:Disconnect() end
+    end
+end
+local function ckIsLocalCoolkid(ch)
+    ch=ch or ckLocalPlayer.Character
+    if not (ch and ch.Parent and ch.Parent.Name=="Killers") then return false end
+    local raw=tostring(ch:GetAttribute("CharacterName") or ch:GetAttribute("ActorDisplayName") or ch.Name)
+    return raw:gsub("^[!#]",""):lower():gsub("0","o"):find("coolkid",1,true)~=nil
+end
+local function ckGetPingSec()
+    local now=ckClock()
+    if now-ckAimState.lastPingAt<0.25 then return ckAimState.cachedPing end
+    ckAimState.lastPingAt=now
+    local ok,p=pcall(ckLocalPlayer.GetNetworkPing,ckLocalPlayer)
+    if ok and type(p)=="number" and p>0 and p<2 then ckAimState.cachedPing=p; return p end
+    local ping=0.05
+    pcall(function()
+        local item=ckStats.Network.ServerStatsItem["Data Ping"]
+        local ms=item and tonumber(item:GetValue())
+        if ms and ms>0 then ping=ckClamp(ms/1000,0.01,1.5) end
+    end)
+    ckAimState.cachedPing=ping
+    return ping
+end
+local function ckExtractAnimIds(value,out,depth)
+    if (depth or 0)>3 or value==nil then return end
+    local typ=type(value)
+    if typ=="string" or typ=="number" then
+        local id=tostring(value):match("%d+"); if id then out[id]=true end
+    elseif typeof(value)=="Instance" and value:IsA("Animation") then
+        local id=tostring(value.AnimationId):match("%d+"); if id then out[id]=true end
+    elseif typ=="table" then
+        for _,v in pairs(value) do ckExtractAnimIds(v,out,(depth or 0)+1) end
+    end
+end
+pcall(function()
+    local assets=ckReplicatedStorage:FindFirstChild("Assets"); if not assets then return end
+    local stopKeys={"WalkspeedOverrideHit","WalkspeedOverrideMiss","WalkspeedOverrideDuration","WalkspeedOverrideCollide"}
+    local function readConfig(module,isBase)
+        if not (module and module:IsA("ModuleScript")) then return end
+        local ok,cfg=pcall(require,module); if not (ok and type(cfg)=="table") then return end
+        if isBase then
+            if type(cfg.WalkspeedOverrideSpeed)=="number" then ckWsoSpec.speed=cfg.WalkspeedOverrideSpeed end
+            if type(cfg.WalkspeedOverrideWindup)=="number" then ckWsoSpec.windup=cfg.WalkspeedOverrideWindup end
+        end
+        local anims=cfg.Animations
+        if type(anims)=="table" then
+            ckExtractAnimIds(anims.WalkspeedOverrideStart,ckWsoSpec.startIds,0)
+            ckExtractAnimIds(anims.WalkspeedOverrideLoop,ckWsoSpec.loopIds,0)
+            for i=1,#stopKeys do ckExtractAnimIds(anims[stopKeys[i]],ckWsoSpec.stopIds,0) end
+        end
+    end
+    local killers=assets:FindFirstChild("Killers")
+    local base=killers and killers:FindFirstChild("c00lkidd")
+    if base then readConfig(base:FindFirstChild("Config"),true) end
+    local skins=assets:FindFirstChild("Skins")
+    local skinFolder=skins and skins:FindFirstChild("Killers") and skins.Killers:FindFirstChild("c00lkidd")
+    if skinFolder then for _,skin in ipairs(skinFolder:GetChildren()) do readConfig(skin:FindFirstChild("Config"),false) end end
+end)
+local function ckUpdateRayFilter(myChar)
+    local filter={}
+    local pf=ckWorkspace:FindFirstChild("Players"); if pf then filter[#filter+1]=pf end
+    if myChar then filter[#filter+1]=myChar end
+    local cam=ckWorkspace.CurrentCamera; if cam then filter[#filter+1]=cam end
+    ckLosParams.FilterDescendantsInstances=filter
+end
+local function ckHasLOS(fromPos,toPos)
+    local delta=toPos-fromPos
+    return delta.Magnitude<0.5 or ckWorkspace:Raycast(fromPos+CK_RAY_LOS,delta,ckLosParams)==nil
+end
+local function ckPickTarget(myChar,myHrp)
+    local pf=ckWorkspace:FindFirstChild("Players")
+    local survivors=pf and pf:FindFirstChild("Survivors")
+    if not (survivors and myHrp) then return nil end
+    ckUpdateRayFilter(myChar)
+    local myPos=myHrp.Position
+    local look=myHrp.CFrame.LookVector
+    local lookFlat=ckV3(look.X,0,look.Z)
+    lookFlat=lookFlat.Magnitude>0.01 and lookFlat.Unit or CK_DEFAULT_LOOK
+    local bestVisible,bestVisibleRoot,bestVisibleHum,bestVisibleScore=nil,nil,nil,math.huge
+    local bestOccluded,bestOccludedRoot,bestOccludedHum,bestOccludedScore=nil,nil,nil,math.huge
+    for _,survivor in ipairs(survivors:GetChildren()) do
+        if survivor:IsA("Model") and survivor~=myChar and not survivor:GetAttribute("Undetectable") then
+            local root=survivor:FindFirstChild("HumanoidRootPart")
+            local hum=survivor:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health>0 then
+                local diff=root.Position-myPos; local dist=diff.Magnitude
+                if dist<=ckAimConfig.MAX_RANGE then
+                    local flat=ckV3(diff.X,0,diff.Z)
+                    local dot=flat.Magnitude>0.05 and lookFlat:Dot(flat.Unit) or 1
+                    local score=dist*(1-0.35*dot)
+                    if ckHasLOS(myPos,root.Position) then
+                        if score<bestVisibleScore then bestVisible,bestVisibleRoot,bestVisibleHum,bestVisibleScore=survivor,root,hum,score end
+                    elseif score<bestOccludedScore then
+                        bestOccluded,bestOccludedRoot,bestOccludedHum,bestOccludedScore=survivor,root,hum,score
+                    end
+                end
+            end
+        end
+    end
+    if bestVisible then return bestVisible,bestVisibleRoot,bestVisibleHum end
+    return bestOccluded,bestOccludedRoot,bestOccludedHum
+end
+local function ckComputeAimPos(myChar,myHrp,targetRoot,targetHum,dt)
+    local targetPos=targetRoot.Position
+    local rawVel=targetRoot.AssemblyLinearVelocity
+    local flatVel=ckV3(rawVel.X,0,rawVel.Z)
+    local speed=flatVel.Magnitude
+    if speed<ckAimConfig.STATIONARY_SPEED_THRESHOLD and targetHum.MoveDirection.Magnitude<0.08 then
+        ckAimState.smoothedVel=ckZero; ckAimState.lastVelDir=nil; return targetPos
+    end
+    if speed>85 then flatVel=flatVel.Unit*85 end
+    local alpha=1-ckExp(-16*ckClamp(dt or 0.016,0.004,0.05))
+    local smoothVel=ckAimState.smoothedVel:Lerp(flatVel,alpha)
+    ckAimState.smoothedVel=smoothVel
+    local jukeScale=1
+    if smoothVel.Magnitude>1.5 then
+        local dir=smoothVel.Unit; local last=ckAimState.lastVelDir
+        if last then
+            local alignment=dir:Dot(last)
+            if alignment<0.65 then jukeScale=ckClamp((alignment+1)*0.45,0.2,0.85) end
+        end
+        ckAimState.lastVelDir=dir
+    end
+    local remaining=ckMax(0,ckWsoSpec.windup-(ckClock()-ckAimState.startedAt))
+    local dist=(targetPos-myHrp.Position).Magnitude
+    local lead=ckClamp((remaining+dist/ckMax(ckWsoSpec.speed,40)+ckGetPingSec()*ckAimConfig.PING_WEIGHT)*jukeScale*ckClamp((dist-3)/10,0,1),0,ckAimConfig.MAX_LEAD_SEC)
+    local predicted=targetPos+smoothVel*lead
+    if ckAimConfig.WALL_CLAMP_PREDICT and lead>0.01 then
+        local segment=predicted-targetPos
+        if segment.Magnitude>0.25 then
+            ckUpdateRayFilter(myChar)
+            local hit=ckWorkspace:Raycast(targetPos+CK_RAY_WALL,segment,ckLosParams)
+            if hit then predicted=hit.Position-segment.Unit*1.2 end
+        end
+    end
+    return predicted
+end
+local function ckStopAim()
+    if ckAimState.aimBound then
+        ckAimState.aimBound=false
+        pcall(ckRunService.UnbindFromRenderStep,ckRunService,CK_AIM_STEP)
+    end
+    if ckAimState.rotLocked then
+        ckAimState.rotLocked=false
+        local hum=ckAimState.boundHum or (ckLocalPlayer.Character and ckLocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+        if hum and hum.Parent then hum.AutoRotate=true end
+    end
+    ckAimState.boundChar=nil; ckAimState.boundHrp=nil; ckAimState.boundHum=nil
+    ckAimState.lockedTarget=nil; ckAimState.lockedHrp=nil; ckAimState.lockedHum=nil
+    ckAimState.smoothedVel=ckZero; ckAimState.lastVelDir=nil; ckAimState.deadlineAt=0
+end
+local function ckAimStep(dt)
+    if not ckAimActive or not ckAimConfig.ENABLED or ckClock()>ckAimState.deadlineAt then return ckStopAim() end
+    local char,root,hum=ckAimState.boundChar,ckAimState.boundHrp,ckAimState.boundHum
+    if not (char and char.Parent and char==ckLocalPlayer.Character and root and root.Parent and hum and hum.Parent and hum.Health>0) then return ckStopAim() end
+    if root:FindFirstChildOfClass("LinearVelocity") then return ckStopAim() end
+    local target,targetRoot,targetHum=ckAimState.lockedTarget,ckAimState.lockedHrp,ckAimState.lockedHum
+    if not (target and target.Parent and target.Parent.Name=="Survivors" and targetRoot and targetRoot.Parent and targetHum and targetHum.Parent and targetHum.Health>0) then return ckStopAim() end
+    local aimPos=ckComputeAimPos(char,root,targetRoot,targetHum,dt)
+    local pos=root.Position; local flat=ckV3(aimPos.X-pos.X,0,aimPos.Z-pos.Z)
+    if flat.Magnitude>0.05 then
+        local goal=ckLookAt(pos,pos+flat.Unit)
+        ckAimState.rotLocked=true; hum.AutoRotate=false; root.AssemblyAngularVelocity=ckZero
+        local smooth=ckClamp(ckAimConfig.STEER_SMOOTHNESS,0.1,1)
+        root.CFrame=smooth>=0.99 and goal or root.CFrame:Lerp(goal,smooth)
+    end
+end
+local function ckStartWindupAim()
+    if not (ckAimActive and ckAimConfig.ENABLED) then return end
+    local char=ckLocalPlayer.Character
+    if not ckIsLocalCoolkid(char) then return end
+    local root=char:FindFirstChild("HumanoidRootPart")
+    local hum=char:FindFirstChildOfClass("Humanoid")
+    if not (root and hum and hum.Health>0) or root:FindFirstChildOfClass("LinearVelocity") then return end
+    local target,targetRoot,targetHum=ckPickTarget(char,root)
+    if not (target and targetRoot and targetHum) then return end
+    local now=ckClock()
+    ckAimState.boundChar=char; ckAimState.boundHrp=root; ckAimState.boundHum=hum
+    ckAimState.lockedTarget=target; ckAimState.lockedHrp=targetRoot; ckAimState.lockedHum=targetHum
+    ckAimState.startedAt=now; ckAimState.smoothedVel=ckZero; ckAimState.lastVelDir=nil
+    ckAimState.deadlineAt=now+ckWsoSpec.windup+0.08; ckAimState.aimBound=true
+    pcall(ckRunService.UnbindFromRenderStep,ckRunService,CK_AIM_STEP)
+    ckRunService:BindToRenderStep(CK_AIM_STEP,Enum.RenderPriority.Character.Value+10,ckAimStep)
+end
+local function ckHookCharacter(char)
+    ckClearConnections(ckCharConns); ckStopAim()
+    if not (char and ckAimActive) then return end
+    task.spawn(function()
+        local hum=char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid",5)
+        local root=char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart",5)
+        local animator=hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator",5))
+        if not (ckAimActive and char.Parent and ckLocalPlayer.Character==char) then return end
+        if animator then
+            ckCharConns[#ckCharConns+1]=animator.AnimationPlayed:Connect(function(track)
+                if not (ckAimActive and ckAimConfig.ENABLED and ckIsLocalCoolkid(char)) then return end
+                local anim=track and track.Animation
+                local id=anim and tostring(anim.AnimationId):match("%d+")
+                local name=string.lower(tostring((anim and anim.Name) or (track and track.Name) or ""))
+                if (id and (ckWsoSpec.loopIds[id] or ckWsoSpec.stopIds[id])) or name:find("walkspeedoverrideloop",1,true) or name:find("walkspeedoverridehit",1,true) or name:find("walkspeedoverridemiss",1,true) or name:find("walkspeedoverridecollide",1,true) then
+                    ckStopAim()
+                elseif (id and ckWsoSpec.startIds[id]) or name:find("walkspeedoverridestart",1,true) then
+                    ckStartWindupAim()
+                end
+            end)
+        end
+        if root then ckCharConns[#ckCharConns+1]=root.ChildAdded:Connect(function(child) if ckAimActive and child:IsA("LinearVelocity") then ckStopAim() end end) end
+        if hum then ckCharConns[#ckCharConns+1]=hum.Died:Connect(ckStopAim) end
+    end)
+end
+local function ckUnloadAim()
+    if not ckAimActive then return end
+    ckAimActive=false; ckStopAim(); ckClearConnections(ckCharConns); ckClearConnections(ckAimConns)
+    rawset(_G,"__COOLKID_WSO_AIM_UNLOAD",nil)
+    rawset(_G,"COOLKID_WSO_AIM",nil)
+end
+local function ckSetBodyAimEnabled(value)
+    ckAimConfig.ENABLED=(value==true)
+    if not ckAimConfig.ENABLED then ckStopAim() end
+end
+if ckLocalPlayer.Character then ckHookCharacter(ckLocalPlayer.Character) end
+ckAimConns[#ckAimConns+1]=ckLocalPlayer.CharacterAdded:Connect(function(char)
+    if ckAimActive then task.delay(0.4,function() if ckAimActive and ckLocalPlayer.Character==char then ckHookCharacter(char) end end) end
+end)
+rawset(_G,"__COOLKID_WSO_AIM_UNLOAD",ckUnloadAim)
+rawset(_G,"COOLKID_WSO_AIM",{
+    config=ckAimConfig,
+    setEnabled=ckSetBodyAimEnabled,
+    setMaxRange=function(n) ckAimConfig.MAX_RANGE=ckClamp(tonumber(n) or 120,15,250) end,
+    setPingWeight=function(n) ckAimConfig.PING_WEIGHT=ckClamp(tonumber(n) or 1,0,2) end,
+    setSteerSmooth=function(n) ckAimConfig.STEER_SMOOTHNESS=ckClamp(tonumber(n) or 0.85,0.1,1) end,
+    unload=ckUnloadAim,
+})
+
 local noliVoidRushOn     = false
 local noliOverrideActive = false
 local noliOrigWalkSpeed  = nil
@@ -112244,8 +113949,162 @@ end)
 
 lp.CharacterAdded:Connect(function() pcall(function() noliStop(); noliOrigWalkSpeed = nil end) end)
 
+-- AUTO PLAY KILLER: pursue survivors on foot and attack inside 12 studs.
+local autoPlayKiller = {
+    Enabled=false, Range=12, Cooldown=1.15, LastAttack=0, Target=nil,
+    Path=nil, Waypoints=nil, WaypointIndex=0, LastPathAt=0,
+    RepathInterval=0.65, LastGoal=nil, BlockedConnection=nil
+}
+local autoPlayPathfinding = game:GetService("PathfindingService")
+local autoPlayAbilityNames = { "Slash", "Stab", "Carving Slash", "Punch" }
+local autoPlayAbilityIndex = 1
+
+local function autoPlayGetSurvivor()
+    local char=lp.Character
+    local root=char and char:FindFirstChild("HumanoidRootPart")
+    local folder=getTeamFolder("Survivors")
+    if not root or not folder then return nil,nil,math.huge end
+    local best,bestRoot,bestDist=nil,nil,math.huge
+    for _,model in ipairs(folder:GetChildren()) do
+        if model:IsA("Model") and model~=char then
+            local hum=model:FindFirstChildOfClass("Humanoid")
+            local r=model:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health>0 and r then
+                local d=(r.Position-root.Position).Magnitude
+                if d<bestDist then best,bestRoot,bestDist=model,r,d end
+            end
+        end
+    end
+    return best,bestRoot,bestDist
+end
+
+local function autoPlayUseAbility()
+    local network=getNetwork()
+    if not network or type(network.FireServerConnection)~="function" then return false end
+    -- Cycle the supported basic-attack identifiers so killers with different
+    -- M1 names can use the one they implement. Only one request is sent per cooldown.
+    local name=autoPlayAbilityNames[autoPlayAbilityIndex]
+    autoPlayAbilityIndex=autoPlayAbilityIndex%#autoPlayAbilityNames+1
+    local ok=pcall(function()
+        network:FireServerConnection("UseActorAbility","REMOTE_EVENT",name)
+    end)
+    return ok
+end
+
+local function autoPlayClearPath()
+    if autoPlayKiller.BlockedConnection then
+        pcall(function() autoPlayKiller.BlockedConnection:Disconnect() end)
+        autoPlayKiller.BlockedConnection=nil
+    end
+    autoPlayKiller.Path=nil
+    autoPlayKiller.Waypoints=nil
+    autoPlayKiller.WaypointIndex=0
+    autoPlayKiller.LastGoal=nil
+end
+
+local function autoPlayStopMovement()
+    local char=lp.Character
+    local hum=char and char:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum:Move(Vector3.zero,false); hum:MoveTo(char:GetPivot().Position) end) end
+    autoPlayClearPath()
+    local sprint=getSprintMod()
+    if sprint and type(sprint)=="table" then pcall(function() sprint.IsSprinting=false end) end
+end
+
+local function autoPlayComputePath(startPos, goalPos)
+    local path=autoPlayPathfinding:CreatePath({
+        AgentRadius=2, AgentHeight=5, AgentCanJump=true, AgentCanClimb=true,
+        WaypointSpacing=4
+    })
+    local ok=pcall(function() path:ComputeAsync(startPos,goalPos) end)
+    if not ok or path.Status~=Enum.PathStatus.Success then
+        autoPlayKiller.Path=nil; autoPlayKiller.Waypoints=nil
+        autoPlayKiller.LastGoal=goalPos
+        return false
+    end
+    autoPlayKiller.Path=path
+    autoPlayKiller.Waypoints=path:GetWaypoints()
+    autoPlayKiller.WaypointIndex=1
+    autoPlayKiller.LastGoal=goalPos
+    if autoPlayKiller.BlockedConnection then pcall(function() autoPlayKiller.BlockedConnection:Disconnect() end) end
+    autoPlayKiller.BlockedConnection=path.Blocked:Connect(function(blockedIndex)
+        if blockedIndex>=autoPlayKiller.WaypointIndex then autoPlayKiller.LastPathAt=0 end
+    end)
+    return #autoPlayKiller.Waypoints>0
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.08)
+        if autoPlayKiller.Enabled then
+            pcall(function()
+                if not aimAmIKiller() then autoPlayStopMovement(); return end
+                local char=lp.Character
+                local root=char and char:FindFirstChild("HumanoidRootPart")
+                local hum=char and char:FindFirstChildOfClass("Humanoid")
+                if not root or not hum or hum.Health<=0 then autoPlayStopMovement(); return end
+                local target,targetRoot,distance=autoPlayGetSurvivor()
+                if not target or not targetRoot then autoPlayStopMovement(); return end
+                autoPlayKiller.Target=target
+                local offset=targetRoot.Position-root.Position
+                local flat=Vector3.new(offset.X,0,offset.Z)
+                if distance>autoPlayKiller.Range then
+                    -- Navigate around walls with Roblox pathfinding; never steer straight through an obstacle.
+                    local now=os.clock()
+                    local goal=targetRoot.Position
+                    local goalShift=autoPlayKiller.LastGoal and (goal-autoPlayKiller.LastGoal).Magnitude or math.huge
+                    if now-autoPlayKiller.LastPathAt>=autoPlayKiller.RepathInterval or goalShift>7 or not autoPlayKiller.Waypoints then
+                        autoPlayKiller.LastPathAt=now
+                        autoPlayComputePath(root.Position,goal)
+                    end
+                    local waypoints=autoPlayKiller.Waypoints
+                    if waypoints and autoPlayKiller.WaypointIndex>0 then
+                        local wp=waypoints[autoPlayKiller.WaypointIndex]
+                        while wp and (Vector3.new(wp.Position.X-root.Position.X,0,wp.Position.Z-root.Position.Z)).Magnitude<3 do
+                            autoPlayKiller.WaypointIndex=autoPlayKiller.WaypointIndex+1
+                            wp=waypoints[autoPlayKiller.WaypointIndex]
+                        end
+                        if wp then
+                            if wp.Action==Enum.PathWaypointAction.Jump then hum.Jump=true end
+                            hum:MoveTo(wp.Position)
+                            local moveDir=Vector3.new(wp.Position.X-root.Position.X,0,wp.Position.Z-root.Position.Z)
+                            if moveDir.Magnitude>0.05 then root.CFrame=CFrame.new(root.Position,root.Position+moveDir.Unit) end
+                            local sprint=getSprintMod()
+                            if sprint and type(sprint)=="table" then pcall(function() sprint.IsSprinting=true end) end
+                        else
+                            hum:Move(Vector3.zero,false)
+                            autoPlayKiller.LastPathAt=0
+                        end
+                    else
+                        -- No valid route: stop and retry rather than pushing into the wall.
+                        hum:Move(Vector3.zero,false)
+                        hum:MoveTo(root.Position)
+                        local sprint=getSprintMod()
+                        if sprint and type(sprint)=="table" then pcall(function() sprint.IsSprinting=false end) end
+                    end
+                else
+                    autoPlayClearPath()
+                    hum:Move(Vector3.zero,false)
+                    local sprint=getSprintMod()
+                    if sprint and type(sprint)=="table" then pcall(function() sprint.IsSprinting=false end) end
+                    if flat.Magnitude>0.05 then root.CFrame=CFrame.new(root.Position,root.Position+flat.Unit) end
+                    local now=os.clock()
+                    if now-autoPlayKiller.LastAttack>=autoPlayKiller.Cooldown then
+                        autoPlayKiller.LastAttack=now
+                        autoPlayUseAbility()
+                    end
+                end
+            end)
+        end
+    end
+end)
+
 secKillerAbilities:Toggle({ Title="Sixer — Air Strafe",       Type="Checkbox", Flag="sixerStrafeOn", Default=sixerStrafeOn, Callback=function(on) pcall(function() sixerStrafeOn=on end) end })
 secKillerAbilities:Toggle({ Title="c00lkidd — Dash Turn",     Type="Checkbox", Flag="coolkidWSOOn",  Default=coolkidWSOOn,  Callback=function(on) pcall(function() coolkidWSOOn=on end) end })
+secKillerAbilities:Toggle({ Title="Auto Play Killer — Sprint & Attack", Type="Checkbox", Flag="autoPlayKillerOn", Default=false, Callback=function(on) pcall(function() autoPlayKiller.Enabled=on; if not on then autoPlayStopMovement(); autoPlayKiller.Target=nil end end) end })
+secKillerAbilities:Toggle({ Title="c00lkidd — WSO Legit Body Aim", Type="Checkbox", Flag="coolkidWSOLegitBodyAim", Default=false, Callback=function(on) pcall(ckSetBodyAimEnabled,on) end })
+secKillerAbilities:Slider({ Title="c00lkidd Body Aim Range", Flag="coolkidWSOAimRange", Step=5, Value={Min=15,Max=250,Default=120}, Callback=function(v) pcall(function() ckAimConfig.MAX_RANGE=v end) end })
+secKillerAbilities:Slider({ Title="c00lkidd Body Aim Smoothness", Flag="coolkidWSOAimSmooth", Step=0.05, Value={Min=0.1,Max=1,Default=0.85}, Callback=function(v) pcall(function() ckAimConfig.STEER_SMOOTHNESS=v end) end })
 secKillerAbilities:Toggle({ Title="Noli — Void Rush Control", Type="Checkbox", Flag="noliVoidRushOn",Default=noliVoidRushOn,Callback=function(on) pcall(function() noliVoidRushOn=on; if not on then noliStop() end end) end })
 
 -- ============================================================
@@ -120938,14 +122797,27 @@ do -- VB scope
     end
 
     local function VB_FacingCheck(killerHRP, myHRP)
+        if not killerHRP or not myHRP then return false end
+        local offset = myHRP.Position - killerHRP.Position
+        local dist = offset.Magnitude
+        -- The visual check has its own distance limit; do not bypass it at point-blank range.
+        if dist > VB.visionRange then return false end
         if not VB.verifyFacing then return true end
-        if not killerHRP or not myHRP then return true end
-        local dist2 = (killerHRP.Position - myHRP.Position).Magnitude
-        if dist2 < 5 then return true end
-        local toMe = (myHRP.Position - killerHRP.Position).Unit
-        local look  = killerHRP.CFrame.LookVector
+        if dist <= 0.001 then return true end
+        local toMe = offset / dist
+        local look = killerHRP.CFrame.LookVector
         local halfAng = math.rad(VB.visionAngle / 2)
         return look:Dot(toMe) >= math.cos(halfAng)
+    end
+
+    local function VB_ValidAutoBlockTarget(killerModel, myHRP)
+        if not killerModel or not killerModel.Parent or not myHRP or not myHRP.Parent then return false end
+        local killerHRP = killerModel:FindFirstChild("HumanoidRootPart")
+        local distPos = VB_GetKillerHRPOrQH(killerModel)
+        if not killerHRP or not distPos then return false end
+        local dist = (distPos - myHRP.Position).Magnitude
+        if dist > VB.detectionRange then return false end
+        return VB_FacingCheck(killerHRP, myHRP)
     end
 
     local function VB_RunHDT(killerModel)
@@ -121077,6 +122949,8 @@ do -- VB scope
                     local lp2 = part.CFrame:PointToObjectSpace(myHRP.Position)
                     local hs = size * 0.5
                     if math.abs(lp2.X) <= hs.X+0.001 and math.abs(lp2.Y) <= hs.Y+0.001 and math.abs(lp2.Z) <= hs.Z+0.001 then
+                        if not VB.autoBlockOn or not VB_ValidAutoBlockTarget(killerModel, VB_GetLocalHRP()) then return end
+                        if not VB_BlockReady() then return end
                         VB_FireBlock()
                         vb_lastBlockTick = tick()
                         VB_ShowCinematic()
@@ -121099,8 +122973,8 @@ do -- VB scope
         if not distPos then return end
         local dist = (distPos - myHRP.Position).Magnitude
 
-        local rangeGate = VB.detectionRange + VB.detectionRange * 0.2
-        if dist > rangeGate then return end
+        -- Both the normal detection range and the visual facing check must pass.
+        if dist > VB.detectionRange then return end
         if not VB_FacingCheck(killerHRP, myHRP) then return end
 
         if VB.hdtEnabled and dist <= VB.hdtTriggerRadius then
@@ -121112,9 +122986,12 @@ do -- VB scope
             task.spawn(VB_BetterDetection, killerModel)
         else
             task.delay(VB.blockDelay, function()
-                if not VB.autoBlockOn or not killerModel.Parent then return end
-                local distCheck = (distPos - myHRP.Position).Magnitude
-                if distCheck > rangeGate then return end
+                if not VB.autoBlockOn then return end
+                -- Re-check live positions after the delay; the target may have moved out
+                -- of range or turned away since the sound/animation was detected.
+                local liveMyHRP = VB_GetLocalHRP()
+                if not VB_ValidAutoBlockTarget(killerModel, liveMyHRP) then return end
+                if not VB_BlockReady() then return end
                 VB_FireBlock()
                 VB_ShowCinematic()
             end)
@@ -121149,10 +123026,19 @@ do -- VB scope
             vb_hitboxPart.CanCollide = false
             vb_hitboxPart.CanTouch = false
             vb_hitboxPart.CanQuery = false
-            vb_hitboxPart.Material = Enum.Material.ForceField
-            vb_hitboxPart.Transparency = 0.58
-            vb_hitboxPart.Color = Color3.fromRGB(255, 70, 70)
+            vb_hitboxPart.Material = Enum.Material.Neon
+            vb_hitboxPart.Transparency = 0.22
+            vb_hitboxPart.Color = Color3.fromRGB(255, 18, 28)
             vb_hitboxPart.Parent = workspace
+            local hitboxOutline = Instance.new("Highlight")
+            hitboxOutline.Name = "V1PR_M1_HitboxOutline"
+            hitboxOutline.Adornee = vb_hitboxPart
+            hitboxOutline.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hitboxOutline.FillColor = Color3.fromRGB(255, 25, 25)
+            hitboxOutline.FillTransparency = 0.58
+            hitboxOutline.OutlineColor = Color3.fromRGB(255, 255, 255)
+            hitboxOutline.OutlineTransparency = 0
+            hitboxOutline.Parent = vb_hitboxPart
         end
         local size = Vector3.new(VB.hitboxX, VB.hitboxY, VB.hitboxZ)
         local look = sourcePart.CFrame.LookVector
@@ -121356,7 +123242,8 @@ do -- VB scope
                 else
                     part.Color = Color3.fromRGB(235,235,255)
                 end
-                if onLine and (lb_animHit[model] or soundRecent2) then
+                if onLine and (lb_animHit[model] or soundRecent2)
+                    and VB_ValidAutoBlockTarget(model, myHRP) then
                     if facingDur2 >= VB.lineFacingDuration
                         and now3 - lb_lastFire >= VB.blockCooldown
                         and now3 - vb_lastBlockTick >= VB.blockCooldown
@@ -121370,6 +123257,7 @@ do -- VB scope
                             if not (myH2 and kH2) then return end
                             local qhOrH2b = VB_GetQueryHitbox(model) or kH2
                             if not LB_IsInLine(qhOrH2b.Position, qhOrH2b.CFrame.LookVector, VB.lineLength, VB.lineRadius, myH2.Position) then return end
+                            if not VB_ValidAutoBlockTarget(model, myH2) or not VB_BlockReady() then return end
                             VB_FireBlock()
                             VB_ShowCinematic()
                         end)
@@ -121839,40 +123727,7 @@ secCinematic:Toggle({
     Callback = function(v) pcall(function() if _VB then _VB.cinematicEnabled = v end end) end
 })
 
--- Dedicated tab placed immediately after Auto Block in the navigation.
-local tabHitboxBlock = __ViperTab({ Title = "Hitbox Block", Icon = "shield-check" })
-local secHitboxBlock = tabHitboxBlock:Section({ Title = "M1 Hitbox Auto Block", Opened = true })
-secHitboxBlock:Toggle({
-    Title = "Enable Hitbox Block", Type = "Checkbox", Flag = "VB_HitboxBlock", Default = false,
-    Callback = function(v)
-        pcall(function() if _VB then _VB.hitboxBlockOn = v end; if shared.SetHitboxBlock then shared.SetHitboxBlock(v) end end)
-    end
-})
-secHitboxBlock:Slider({
-    Title = "Hitbox Width (X)", Flag = "VB_HitboxX", Step = 0.5,
-    Value = { Min = 1, Max = 18, Default = 5 },
-    Callback = function(v) pcall(function() if _VB then _VB.hitboxX = v end end) end
-})
-secHitboxBlock:Slider({
-    Title = "Hitbox Height (Y)", Flag = "VB_HitboxY", Step = 0.5,
-    Value = { Min = 1, Max = 18, Default = 5 },
-    Callback = function(v) pcall(function() if _VB then _VB.hitboxY = v end end) end
-})
-secHitboxBlock:Slider({
-    Title = "Hitbox Depth (Z)", Flag = "VB_HitboxZ", Step = 0.5,
-    Value = { Min = 1, Max = 24, Default = 7 },
-    Callback = function(v) pcall(function() if _VB then _VB.hitboxZ = v end end) end
-})
-secHitboxBlock:Slider({
-    Title = "Forward Offset", Flag = "VB_HitboxOffset", Step = 0.25,
-    Value = { Min = -4, Max = 8, Default = 0 },
-    Callback = function(v) pcall(function() if _VB then _VB.hitboxForwardOffset = v end end) end
-})
-secHitboxBlock:Slider({
-    Title = "Visual Duration (s)", Flag = "VB_HitboxDuration", Step = 0.05,
-    Value = { Min = 0.05, Max = 1, Default = 0.28 },
-    Callback = function(v) pcall(function() if _VB then _VB.hitboxVisualDuration = v end end) end
-})
+-- Hitbox Block controls were moved beneath Sentinel in the main Viperblock navigation.
 end
 
 
